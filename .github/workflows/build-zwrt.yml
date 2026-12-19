@@ -81,9 +81,9 @@ jobs:
       - name: Add custom feeds / plugins (optional)
         working-directory: zwrt
         run: |
-          # 【Vantage 主题及配套插件】固定到 v1.4.0 发布标签
+          # 【Vantage 主题及配套插件】跟踪上游默认分支，始终使用最新版本
           [ -f feeds.conf ] || cp feeds.conf.default feeds.conf
-          echo "src-git vantage https://github.com/anothaDev/luci-theme-vantage.git;v1.4.0" >> feeds.conf
+          echo "src-git vantage https://github.com/anothaDev/luci-theme-vantage.git" >> feeds.conf
 
           # 【自定义 rootfs 文件】首次启动自动选中 Vantage 主题
           mkdir -p files
