@@ -15,9 +15,10 @@ on:
         description: "同时编译全部 kmod 模块并打包（适合自建 kmod 源）"
         type: boolean
         default: false
-  # 如需每周自动同步 fxfall/ZWRT 最新代码并发布，取消下面两行注释：
-  # schedule:
-  #   - cron: "0 20 * * 0"
+  # 每天早上 5 点（北京时间 UTC+8）自动同步 fxfall/ZWRT next 并编译发布
+  # GitHub Actions cron 使用 UTC 时间，北京时间 05:00 = UTC 21:00（前一天）
+  schedule:
+    - cron: "0 21 * * *"
 
 permissions:
   contents: write
