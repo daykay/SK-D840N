@@ -1,0 +1,160 @@
+name: Build ZWRT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "配置文件路径"
+        required: true
+        default: "configs/my.config"
+      enable_ccache:
+        description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
+        type: boolean
+        default: true
+      all_kmods:
+        description: "同时编译全部 kmod 模块并打包（适合自建 kmod 源）"
+        type: boolean
+        default: false
+  # 如需每周自动同步 fxfall/ZWRT 最新代码并发布，取消下面两行注释：
+  # schedule:
+  #   - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      # 限制 ccache 容量上限，避免超出 GitHub 仓库免费 10 GB 缓存总额
+      CCACHE_MAXSIZE: 4G
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
+      - name: Restore ccache & dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-
+
+      - name: Add custom feeds / plugins (optional)
+        working-directory: zwrt
+        run: |
+          # 【Vantage 主题及配套插件】固定到 v1.4.0 发布标签
+          [ -f feeds.conf ] || cp feeds.conf.default feeds.conf
+          echo "src-git vantage https://github.com/anothaDev/luci-theme-vantage.git;v1.4.0" >> feeds.conf
+
+          # 【自定义 rootfs 文件】首次启动自动选中 Vantage 主题
+          mkdir -p files
+          cp -a "$GITHUB_WORKSPACE/files/." files/
+
+          # 【方式 A】追加第三方插件源到 feeds.conf（按需取消注释并替换为目标仓库）：
+          # echo "src-git extra https://github.com/<owner>/<repo>.git" >> feeds.conf
+
+          # 【方式 B】直接克隆单个第三方插件仓库到 package/custom/：
+          # mkdir -p package/custom
+          # git clone --depth=1 https://github.com/<owner>/<plugin-repo>.git package/custom/<plugin-repo>
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply .config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          cp "${CONFIG_FILE}" zwrt/.config
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          fi
+          if [ "${ALL_KMODS}" = "true" ]; then
+            echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
+          fi
+          cd zwrt
+          make defconfig
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
+          make -j$(nproc) || make -j1 V=s
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
+
+      - name: Collect artifacts
+        env:
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          mkdir -p release
+          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
+          if [ "${ALL_KMODS}" = "true" ] && [ -d zwrt/bin/targets/zte/zx279133/packages ]; then
+            tar -C zwrt/bin/targets/zte/zx279133 -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+          fi
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - Config: `${{ inputs.config_file || 'configs/my.config' }}`
+          files: release/*

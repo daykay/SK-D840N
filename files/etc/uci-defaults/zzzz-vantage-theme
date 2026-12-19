@@ -1,0 +1,5 @@
+#!/bin/sh
+# 确保首次启动后使用 Vantage 主题（排在固件自带的主题脚本之后执行）
+uci set luci.main.mediaurlbase=/luci-static/vantage
+uci commit luci
+exit 0
