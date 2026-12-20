@@ -12,7 +12,7 @@ on:
         type: boolean
         default: true
       all_kmods:
-        description: "同时编译全部 kmod 模块并打包（适合自建 kmod 源）"
+        description: "同时编译全部 kmod 模块（不单独打包发布）"
         type: boolean
         default: false
   # 每天早上 5 点（北京时间 UTC+8）自动同步 fxfall/ZWRT next 并编译发布
@@ -60,7 +60,9 @@ jobs:
       - name: Clone fxfall/ZWRT (next)
         id: zwrt
         run: |
-          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          # 必须保留完整提交历史：DISTRIB_REVISION 由提交数计算（r<count>-<hash>），
+          # 浅克隆会得到 r1-<hash>，导致 luci-app-fwupdate 无法比较新旧版本
+          git clone --single-branch -b next https://github.com/fxfall/ZWRT.git zwrt
           SHA=$(git -C zwrt rev-parse --short HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
@@ -97,6 +99,11 @@ jobs:
           echo "c8a6c83eeb49ca2407932fb5e95785776128cef87db75ebaea0fe4171eee2157  $key" | sha256sum -c -
           cp "$key" files/etc/apk/keys/vantage-signing.pem
           rm -f "$key"
+
+          # 【固件在线升级】让 luci-app-fwupdate 检查当前仓库的 GitHub Releases
+          mkdir -p files/etc/config
+          printf "config fwupdate 'main'\n\toption auto_check '1'\n\toption repo '%s'\n" \
+            "${GITHUB_REPOSITORY}" > files/etc/config/fwupdate
 
           # 【方式 A】追加第三方插件源到 feeds.conf（按需取消注释并替换为目标仓库）：
           # echo "src-git extra https://github.com/<owner>/<repo>.git" >> feeds.conf
@@ -148,14 +155,21 @@ jobs:
           fi
 
       - name: Collect artifacts
-        env:
-          ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
+          set -euo pipefail
+          # 与固件内 DISTRIB_REVISION 一致，例如 r38909-18b484bb2e
+          REV=$(cd zwrt && bash scripts/getver.sh)
+          SYSUPGRADE_SRC=$(find zwrt/bin/targets/zte/zx279133 -type f \
+            -name 'zwrt-*-skyworth_sk-d840n-squashfs-sysupgrade.bin' -print -quit)
+          INITRAMFS_SRC=$(find zwrt/bin/targets/zte/zx279133 -type f \
+            -name 'zwrt-*-skyworth_sk-d840n-initramfs.itb' -print -quit)
+          [ -n "$SYSUPGRADE_SRC" ] || { echo "未找到 sysupgrade 镜像" >&2; exit 1; }
+          [ -n "$INITRAMFS_SRC" ] || { echo "未找到 initramfs 镜像" >&2; exit 1; }
           mkdir -p release
-          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
-          if [ "${ALL_KMODS}" = "true" ] && [ -d zwrt/bin/targets/zte/zx279133/packages ]; then
-            tar -C zwrt/bin/targets/zte/zx279133 -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
-          fi
+          # 文件名以 -r<提交数>-<hash>.bin 结尾，供 luci-app-fwupdate 识别并比较版本
+          cp -v "$SYSUPGRADE_SRC" "release/zwrt-zte-zx279133-skyworth_sk-d840n-squashfs-sysupgrade-${REV}.bin"
+          cp -v "$INITRAMFS_SRC" release/zwrt-zte-zx279133-skyworth_sk-d840n-initramfs.itb
+          echo "Firmware revision: ${REV}"
           ls -lh release/
 
       - name: Publish GitHub Release
