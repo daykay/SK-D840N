@@ -90,6 +90,14 @@ jobs:
           mkdir -p files
           cp -a "$GITHUB_WORKSPACE/files/." files/
 
+          # 【Vantage 官方签名源密钥】用于固件内 apk 验证自定义源
+          mkdir -p files/etc/apk/keys
+          key=$(mktemp)
+          wget -O "$key" https://anothadev.github.io/luci-theme-vantage/vantage-signing.pem
+          echo "c8a6c83eeb49ca2407932fb5e95785776128cef87db75ebaea0fe4171eee2157  $key" | sha256sum -c -
+          cp "$key" files/etc/apk/keys/vantage-signing.pem
+          rm -f "$key"
+
           # 【方式 A】追加第三方插件源到 feeds.conf（按需取消注释并替换为目标仓库）：
           # echo "src-git extra https://github.com/<owner>/<repo>.git" >> feeds.conf
 
