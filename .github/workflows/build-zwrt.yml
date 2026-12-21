@@ -18,7 +18,8 @@ on:
   # 每天早上 3:57（北京时间 UTC+8）自动同步 fxfall/ZWRT next 并编译发布
   # GitHub Actions cron 使用 UTC 时间，北京时间 03:57 = UTC 19:57（前一天）
   schedule:
-    - cron: "57 19 * * *"
+    - cron: '11 4 * * *'
+      timezone: "Asia/Shanghai"
 
 permissions:
   contents: write
