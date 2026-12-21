@@ -174,13 +174,17 @@ jobs:
           fi
 
       - name: Collect artifacts
-        shell: bash
         env:
           MODEL: ${{ steps.zwrt.outputs.model }}
         run: |
           set -euo pipefail
           # 与固件内 DISTRIB_REVISION 一致，例如 r38909-18b484bb2e
-          REV=$(cd zwrt && bash scripts/getver.sh)
+          REV=$(cat zwrt/bin/targets/zte/zx279133/version.buildinfo 2>/dev/null | head -n1 | tr -d '\r')
+          [ -n "$REV" ] || REV=$(cd zwrt && bash scripts/getver.sh)
+          echo "$REV" | grep -Eq '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$' || {
+            echo "无法获取有效的固件版本号 (${REV:-empty})" >&2
+            exit 1
+          }
           SYSUPGRADE_SRC=$(find zwrt/bin/targets/zte/zx279133 -type f \
             -name 'zwrt-*-skyworth_sk-d840n-squashfs-sysupgrade.bin' -print -quit)
           INITRAMFS_SRC=$(find zwrt/bin/targets/zte/zx279133 -type f \
@@ -195,13 +199,6 @@ jobs:
           cp -v "$SYSUPGRADE_SRC" "release/zwrt-zte-zx279133-${MODEL}-squashfs-sysupgrade-${REV}.bin"
           cp -v "$INITRAMFS_SRC" "release/zwrt-zte-zx279133-${MODEL}-initramfs.itb"
           cp -v "$MANIFEST_SRC" "release/packages-${MODEL}.txt"
-          PKG_COUNT=$(grep -c . "$MANIFEST_SRC")
-          BUILD_TIME=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')
-          {
-            echo "FW_REV=${REV}"
-            echo "PKG_COUNT=${PKG_COUNT}"
-            echo "BUILD_TIME=${BUILD_TIME}"
-          } >> "$GITHUB_ENV"
           echo "Firmware revision: ${REV}"
           ls -lh release/
 
@@ -212,6 +209,16 @@ jobs:
           STAMP: ${{ steps.zwrt.outputs.stamp }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
+          REV=$(cat zwrt/bin/targets/zte/zx279133/version.buildinfo 2>/dev/null | head -n1 | tr -d '\r')
+          [ -n "$REV" ] || REV=$(cd zwrt && bash scripts/getver.sh)
+          echo "$REV" | grep -Eq '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$' || {
+            echo "无法获取有效的固件版本号 (${REV:-empty})" >&2
+            exit 1
+          }
+          PKG_COUNT=$(grep -c . "release/packages-${ZTE_MODEL}.txt")
+          BUILD_TIME=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')
+          export FW_REV="$REV" PKG_COUNT BUILD_TIME
           python3 - <<'PY'
           import json
           import os
