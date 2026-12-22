@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
       # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
