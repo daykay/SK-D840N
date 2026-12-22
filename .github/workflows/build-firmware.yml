@@ -1,4 +1,4 @@
-name: Build Firmware
+name: 构建固件
 
 on:
   workflow_dispatch:
@@ -35,7 +35,7 @@ jobs:
       CCACHE_MAXSIZE: 4G
 
     steps:
-      - name: Checkout config repo
+      - name: 检出配置仓库
         uses: actions/checkout@v4
 
       - name: 查看系统配置
@@ -46,7 +46,7 @@ jobs:
           free -h
           df -h
 
-      - name: Install build dependencies
+      - name: 安装构建依赖
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
@@ -60,7 +60,7 @@ jobs:
             qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
             uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
 
-      - name: Clone fxfall/ZWRT (next)
+      - name: 克隆 fxfall/ZWRT（next）
         id: zwrt
         run: |
           # 必须保留完整提交历史：DISTRIB_REVISION 由提交数计算（r<count>-<hash>），
@@ -75,7 +75,7 @@ jobs:
           echo "tag=${MODEL}-${STAMP}" >> "$GITHUB_OUTPUT"
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
-      - name: Restore ccache & dl cache
+      - name: 恢复 ccache 与 dl 缓存
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
         uses: actions/cache@v4
         with:
@@ -87,7 +87,7 @@ jobs:
             zwrt-ccache-${{ hashFiles('configs/**') }}-
             zwrt-ccache-
 
-      - name: Add custom feeds / plugins (optional)
+      - name: 添加自定义 feeds / 插件（可选）
         working-directory: zwrt
         run: |
           # 【Vantage 主题及配套插件】跟踪上游默认分支，始终使用最新版本
@@ -118,13 +118,13 @@ jobs:
           # mkdir -p package/custom
           # git clone --depth=1 https://github.com/<owner>/<plugin-repo>.git package/custom/<plugin-repo>
 
-      - name: Update & install feeds
+      - name: 更新并安装 feeds
         working-directory: zwrt
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Apply .config
+      - name: 应用 .config
         env:
           CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
@@ -140,13 +140,13 @@ jobs:
           cd zwrt
           make defconfig
 
-      - name: Download sources
+      - name: 下载源码
         working-directory: zwrt
         run: |
           make download -j$(nproc)
           find dl -size -1024c -exec rm -f {} \;
 
-      - name: Build firmware
+      - name: 编译固件
         working-directory: zwrt
         env:
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
@@ -160,7 +160,7 @@ jobs:
             CCACHE_DIR="$PWD/.ccache" ccache -s || true
           fi
 
-      - name: Collect artifacts
+      - name: 收集产物
         env:
           MODEL: ${{ steps.zwrt.outputs.model }}
         run: |
@@ -189,7 +189,7 @@ jobs:
           echo "Firmware revision: ${REV}"
           ls -lh release/
 
-      - name: Generate release notes
+      - name: 生成发布说明
         env:
           ZTE_MODEL: ${{ steps.zwrt.outputs.model }}
           ZWRT_SHA: ${{ steps.zwrt.outputs.sha }}
@@ -298,10 +298,10 @@ jobs:
           print(out.read_text(encoding="utf-8"))
           PY
 
-      - name: Publish GitHub Release
+      - name: 发布 GitHub 版本
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.zwrt.outputs.tag }}
-          name: "${{ steps.zwrt.outputs.model }} ${{ steps.zwrt.outputs.stamp }}"
+          name: "固件 ${{ steps.zwrt.outputs.model }} ${{ steps.zwrt.outputs.stamp }}"
           body_path: release-notes.md
           files: release/*
