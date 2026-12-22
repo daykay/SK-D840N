@@ -15,10 +15,9 @@ on:
         description: "同时编译全部 kmod 模块（不单独打包发布）"
         type: boolean
         default: false
-  # 每天 4:11 触发
+  # 每天 04:11 北京时间触发（UTC 为前一日 20:11，GitHub Actions cron 默认按 UTC 解释）
   schedule:
-    - cron: '11 4 * * *'
-      timezone: "Asia/Shanghai"
+    - cron: '11 20 * * *'
 
 permissions:
   contents: write
