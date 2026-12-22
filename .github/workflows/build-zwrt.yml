@@ -37,9 +37,12 @@ jobs:
       - name: Checkout config repo
         uses: actions/checkout@v4
 
-      - name: Free disk space
+      - name: 查看系统配置
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          uname -a
+          cat /etc/os-release
+          nproc
+          free -h
           df -h
 
       - name: Install build dependencies
