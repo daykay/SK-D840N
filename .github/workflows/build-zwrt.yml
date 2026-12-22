@@ -1,4 +1,4 @@
-name: Build ZWRT Firmware
+name: Build Firmware
 
 on:
   workflow_dispatch:
