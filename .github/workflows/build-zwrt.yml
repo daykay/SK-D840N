@@ -26,13 +26,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    # 在 Debian 13 (trixie) 容器中编译，保证与 Debian 13 工具链环境一致
-    container: debian:13
     timeout-minutes: 240
-    # OpenWrt 构建系统禁止 root 编译，默认以非 root 用户 builder 执行脚本
-    defaults:
-      run:
-        shell: sudo -u builder -H bash --noprofile --norc -eo pipefail {0}
     env:
       # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
       CCACHE_COMPILERCHECK: content
@@ -41,36 +35,30 @@ jobs:
       CCACHE_MAXSIZE: 4G
 
     steps:
-      # 容器基于 Debian 13，默认不含 git 等构建工具，需先安装依赖再 checkout
-      - name: Install build dependencies (Debian 13)
-        shell: bash
-        run: |
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update -y
-          apt-get install -y \
-            ack antlr3 asciidoc autoconf automake autopoint bc binutils bison build-essential \
-            bzip2 ca-certificates ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
-            gcc-multilib g++-multilib git gperf haveged help2man intltool \
-            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
-            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
-            libssl-dev libtool libyaml-dev lld llvm ninja-build 7zip patch \
-            passwd pkgconf perl python3 python3-pip python3-ply python3-docutils python3-pyelftools \
-            qemu-utils re2c rsync scons squashfs-tools subversion sudo swig texinfo time tzdata \
-            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
-          # 创建非 root 编译用户（UID 1001 与 GitHub Runner 宿主机用户对齐，避免命令文件写权限问题）
-          groupadd -g 1001 builder
-          useradd -m -u 1001 -g 1001 -s /bin/bash builder
-          # root 调用 sudo 切换用户时保留步骤环境变量（HOME 由 -H 指向 builder）
-          echo 'Defaults:root !env_reset' > /etc/sudoers.d/90-builder-env
-          chmod 440 /etc/sudoers.d/90-builder-env
-          rm -rf /var/lib/apt/lists/*
-
       - name: Checkout config repo
         uses: actions/checkout@v4
 
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
       - name: Clone fxfall/ZWRT (next)
         id: zwrt
-        shell: bash
         run: |
           # 必须保留完整提交历史：DISTRIB_REVISION 由提交数计算（r<count>-<hash>），
           # 浅克隆会得到 r1-<hash>，导致 luci-app-fwupdate 无法比较新旧版本
@@ -95,10 +83,6 @@ jobs:
           restore-keys: |
             zwrt-ccache-${{ hashFiles('configs/**') }}-
             zwrt-ccache-
-
-      - name: Fix workspace ownership
-        shell: bash
-        run: chown -R builder:builder "$GITHUB_WORKSPACE"
 
       - name: Add custom feeds / plugins (optional)
         working-directory: zwrt
