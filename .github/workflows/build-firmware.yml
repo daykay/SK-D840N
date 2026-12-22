@@ -1,6 +1,10 @@
 name: 构建固件
 
 on:
+  # 每天 07:58 中国时间触发
+  schedule:
+    - cron: '58 7 * * *'
+      timezone: "Asia/Shanghai"
   workflow_dispatch:
     inputs:
       config_file:
@@ -15,10 +19,6 @@ on:
         description: "同时编译全部 kmod 模块（不单独打包发布）"
         type: boolean
         default: false
-  # 每天 07:51 中国时间触发
-  schedule:
-    - cron: '51 7 * * *'
-      timezone: "Asia/Shanghai"
 
 permissions:
   contents: write
