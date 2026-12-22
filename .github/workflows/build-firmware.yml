@@ -1,9 +1,9 @@
 name: Build Firmware
 
 on:
-  # 每天 07:58 中国时间触发
+  # 每天 04:07 中国时间触发
   schedule:
-    - cron: '58 7 * * *'
+    - cron: '7 4 * * *'
       timezone: "Asia/Shanghai"
   workflow_dispatch:
     inputs:
