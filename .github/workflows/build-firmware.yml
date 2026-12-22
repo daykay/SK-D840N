@@ -1,4 +1,4 @@
-name: 构建固件
+name: Build Firmware
 
 on:
   # 每天 07:58 中国时间触发
