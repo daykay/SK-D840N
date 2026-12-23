@@ -7,10 +7,14 @@ on:
       timezone: "Asia/Shanghai"
   workflow_dispatch:
     inputs:
-      config_file:
-        description: "配置文件路径"
-        required: true
-        default: "configs/my.config"
+      targets:
+        description: "编译目标"
+        type: choice
+        options:
+          - all
+          - sk-d840n
+          - ac2100
+        default: "all"
       enable_ccache:
         description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
         type: boolean
@@ -24,15 +28,64 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - name: 生成编译矩阵
+        id: set
+        env:
+          TARGETS: ${{ inputs.targets || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          targets = {
+              "sk-d840n": {
+                  "key": "sk-d840n",
+                  "config": "configs/my.config",
+                  "model": "skyworth_sk-d840n",
+                  "target_dir": "zte/zx279133",
+                  "image_prefix": "zwrt-zte-zx279133",
+                  "initramfs_suffix": "initramfs.itb",
+              },
+              "ac2100": {
+                  "key": "ac2100",
+                  "config": "configs/ac2100.config",
+                  "model": "xiaomi_mi-router-ac2100",
+                  "target_dir": "ramips/mt7621",
+                  "image_prefix": "zwrt-ramips-mt7621",
+                  "initramfs_suffix": "initramfs-kernel.bin",
+              },
+          }
+
+          selected = os.environ.get("TARGETS", "all") or "all"
+          if selected == "all":
+              included = list(targets.values())
+          elif selected in targets:
+              included = [targets[selected]]
+          else:
+              raise SystemExit(f"未知编译目标: {selected}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("matrix=" + json.dumps({"include": included}) + "\n")
+          PY
+
   build:
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: file_macro,locale,time_macros
-      # 限制 ccache 容量上限，避免超出 GitHub 仓库免费 10 GB 缓存总额
-      CCACHE_MAXSIZE: 4G
+      # 两个目标各自缓存，单份上限 2G，避免超出 GitHub 仓库免费 10 GB 缓存总额
+      CCACHE_MAXSIZE: 2G
 
     steps:
       - name: 检出配置仓库
@@ -63,11 +116,12 @@ jobs:
 
       - name: 克隆 fxfall/ZWRT（next）
         id: zwrt
+        env:
+          MODEL: ${{ matrix.model }}
         run: |
           # 必须保留完整提交历史：DISTRIB_REVISION 由提交数计算（r<count>-<hash>），
           # 浅克隆会得到 r1-<hash>，导致 luci-app-fwupdate 无法比较新旧版本
           git clone --single-branch -b next https://github.com/fxfall/ZWRT.git zwrt
-          MODEL=skyworth_sk-d840n
           STAMP=$(TZ='Asia/Shanghai' date +'%y%m%d-%H%M')
           SHA=$(git -C zwrt rev-parse --short=11 HEAD)
           echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
@@ -83,10 +137,10 @@ jobs:
           path: |
             zwrt/.ccache
             zwrt/dl
-          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          key: zwrt-ccache-${{ matrix.key }}-${{ hashFiles(matrix.config) }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-ccache-${{ hashFiles('configs/**') }}-
-            zwrt-ccache-
+            zwrt-ccache-${{ matrix.key }}-${{ hashFiles(matrix.config) }}-
+            zwrt-ccache-${{ matrix.key }}-
 
       - name: 添加自定义 feeds / 插件（可选）
         working-directory: zwrt
@@ -127,13 +181,16 @@ jobs:
 
       - name: 应用 .config
         env:
-          CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+          CONFIG_FILE: ${{ matrix.config }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
           cp "${CONFIG_FILE}" zwrt/.config
           if [ "${ENABLE_CCACHE}" = "true" ]; then
-            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+            grep -q '^CONFIG_DEVEL=y' zwrt/.config || printf '\nCONFIG_DEVEL=y\n' >> zwrt/.config
+            grep -q '^CONFIG_CCACHE=y' zwrt/.config || printf 'CONFIG_CCACHE=y\n' >> zwrt/.config
+          else
+            sed -i '/^CONFIG_DEVEL=/d;/^CONFIG_CCACHE=/d' zwrt/.config
           fi
           if [ "${ALL_KMODS}" = "true" ]; then
             echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
@@ -163,48 +220,56 @@ jobs:
 
       - name: 收集产物
         env:
-          MODEL: ${{ steps.zwrt.outputs.model }}
+          MODEL: ${{ matrix.model }}
+          TARGET_DIR: ${{ matrix.target_dir }}
+          IMAGE_PREFIX: ${{ matrix.image_prefix }}
+          INITRAMFS_SUFFIX: ${{ matrix.initramfs_suffix }}
         run: |
           set -euo pipefail
+          TARGET_PATH="zwrt/bin/targets/${TARGET_DIR}"
           # 与固件内 DISTRIB_REVISION 一致，例如 r38909-18b484bb2e
-          REV=$(cat zwrt/bin/targets/zte/zx279133/version.buildinfo 2>/dev/null | head -n1 | tr -d '\r')
+          REV=$(cat "${TARGET_PATH}/version.buildinfo" 2>/dev/null | head -n1 | tr -d '\r')
           [ -n "$REV" ] || REV=$(cd zwrt && bash scripts/getver.sh)
           echo "$REV" | grep -Eq '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$' || {
             echo "无法获取有效的固件版本号 (${REV:-empty})" >&2
             exit 1
           }
-          SYSUPGRADE_SRC=$(find zwrt/bin/targets/zte/zx279133 -type f \
-            -name 'zwrt-*-skyworth_sk-d840n-squashfs-sysupgrade.bin' -print -quit)
-          INITRAMFS_SRC=$(find zwrt/bin/targets/zte/zx279133 -type f \
-            -name 'zwrt-*-skyworth_sk-d840n-initramfs.itb' -print -quit)
-          MANIFEST_SRC=$(find zwrt/bin/targets/zte/zx279133 -type f \
+          SYSUPGRADE_SRC=$(find "${TARGET_PATH}" -type f \
+            -name "zwrt-*-${MODEL}-squashfs-sysupgrade.bin" -print -quit)
+          INITRAMFS_SRC=$(find "${TARGET_PATH}" -type f \
+            -name "zwrt-*-${MODEL}-${INITRAMFS_SUFFIX}" -print -quit)
+          MANIFEST_SRC=$(find "${TARGET_PATH}" -type f \
             -name "zwrt-*-${MODEL}.manifest" -print -quit)
           [ -n "$SYSUPGRADE_SRC" ] || { echo "未找到 sysupgrade 镜像" >&2; exit 1; }
           [ -n "$INITRAMFS_SRC" ] || { echo "未找到 initramfs 镜像" >&2; exit 1; }
           [ -n "$MANIFEST_SRC" ] || { echo "未找到软件包清单" >&2; exit 1; }
           mkdir -p release
           # 文件名以 -r<提交数>-<hash>.bin 结尾，供 luci-app-fwupdate 识别并比较版本
-          cp -v "$SYSUPGRADE_SRC" "release/zwrt-zte-zx279133-${MODEL}-squashfs-sysupgrade-${REV}.bin"
-          cp -v "$INITRAMFS_SRC" "release/zwrt-zte-zx279133-${MODEL}-initramfs.itb"
+          cp -v "$SYSUPGRADE_SRC" "release/${IMAGE_PREFIX}-${MODEL}-squashfs-sysupgrade-${REV}.bin"
+          cp -v "$INITRAMFS_SRC" "release/${IMAGE_PREFIX}-${MODEL}-${INITRAMFS_SUFFIX}"
           cp -v "$MANIFEST_SRC" "release/packages-${MODEL}.txt"
           echo "Firmware revision: ${REV}"
           ls -lh release/
 
       - name: 生成发布说明
         env:
-          ZTE_MODEL: ${{ steps.zwrt.outputs.model }}
+          TARGET_MODEL: ${{ matrix.model }}
+          TARGET_DIR: ${{ matrix.target_dir }}
+          IMAGE_PREFIX: ${{ matrix.image_prefix }}
+          INITRAMFS_SUFFIX: ${{ matrix.initramfs_suffix }}
           ZWRT_SHA: ${{ steps.zwrt.outputs.sha }}
           STAMP: ${{ steps.zwrt.outputs.stamp }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          REV=$(cat zwrt/bin/targets/zte/zx279133/version.buildinfo 2>/dev/null | head -n1 | tr -d '\r')
+          TARGET_PATH="zwrt/bin/targets/${TARGET_DIR}"
+          REV=$(cat "${TARGET_PATH}/version.buildinfo" 2>/dev/null | head -n1 | tr -d '\r')
           [ -n "$REV" ] || REV=$(cd zwrt && bash scripts/getver.sh)
           echo "$REV" | grep -Eq '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$' || {
             echo "无法获取有效的固件版本号 (${REV:-empty})" >&2
             exit 1
           }
-          PKG_COUNT=$(grep -c . "release/packages-${ZTE_MODEL}.txt")
+          PKG_COUNT=$(grep -c . "release/packages-${TARGET_MODEL}.txt")
           BUILD_TIME=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')
           export FW_REV="$REV" PKG_COUNT BUILD_TIME
           python3 - <<'PY'
@@ -213,7 +278,10 @@ jobs:
           import pathlib
           import re
 
-          model = os.environ["ZTE_MODEL"]
+          model = os.environ["TARGET_MODEL"]
+          target_dir = os.environ["TARGET_DIR"]
+          image_prefix = os.environ["IMAGE_PREFIX"]
+          initramfs_suffix = os.environ["INITRAMFS_SUFFIX"]
           rev = os.environ.get("FW_REV", "")
           stamp = os.environ.get("STAMP", "")
           build_time = os.environ.get("BUILD_TIME", "")
@@ -223,7 +291,7 @@ jobs:
           manifest_lines = [line.strip() for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
           installed = [line.split(" - ", 1)[0].strip() for line in manifest_lines]
 
-          profiles_path = pathlib.Path("zwrt/bin/targets/zte/zx279133/profiles.json")
+          profiles_path = pathlib.Path(f"zwrt/bin/targets/{target_dir}/profiles.json")
           profile = json.loads(profiles_path.read_text(encoding="utf-8"))
           version_number = profile.get("version_number") or "25.12-SNAPSHOT"
           default_pkgs = set(profile.get("default_packages", []))
@@ -261,8 +329,8 @@ jobs:
           cfg_sha = os.environ.get("GITHUB_SHA", "")[:7]
           zwrt_sha = os.environ.get("ZWRT_SHA", "")
           version = f"{version_number}-{stamp}"
-          sysup = f"zwrt-zte-zx279133-{model}-squashfs-sysupgrade-{rev}.bin"
-          initramfs = f"zwrt-zte-zx279133-{model}-initramfs.itb"
+          sysup = f"{image_prefix}-{model}-squashfs-sysupgrade-{rev}.bin"
+          initramfs = f"{image_prefix}-{model}-{initramfs_suffix}"
 
           lines = [
               f"# ZWRT 固件 · {model}",
@@ -288,7 +356,7 @@ jobs:
               "## 产物说明",
               "",
               f"- `{sysup}`：系统内升级用",
-              f"- `{initramfs}`：U-Boot / 原厂工具刷入用",
+              f"- `{initramfs}`：initramfs 引导镜像（首次刷入 / 救援用）",
               "",
               "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。",
               "",
