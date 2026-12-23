@@ -42,6 +42,7 @@ jobs:
         run: |
           uname -a
           cat /etc/os-release
+          lscpu
           nproc
           free -h
           df -h
