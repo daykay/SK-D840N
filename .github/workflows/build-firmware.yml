@@ -141,6 +141,7 @@ jobs:
           restore-keys: |
             zwrt-ccache-${{ matrix.key }}-${{ hashFiles(matrix.config) }}-
             zwrt-ccache-${{ matrix.key }}-
+            zwrt-ccache-
 
       - name: 添加自定义 feeds / 插件（可选）
         working-directory: zwrt
