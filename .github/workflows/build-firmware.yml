@@ -8,21 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: "编译目标"
+        description: "编译目标（默认编译全部）"
         type: choice
         options:
           - all
           - sk-d840n
           - ac2100
         default: "all"
-      enable_ccache:
-        description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
-        type: boolean
-        default: true
-      all_kmods:
-        description: "同时编译全部 kmod 模块（不单独打包发布）"
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -131,7 +123,6 @@ jobs:
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
       - name: 恢复 ccache 与 dl 缓存
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
         uses: actions/cache@v4
         with:
           path: |
@@ -183,19 +174,10 @@ jobs:
       - name: 应用 .config
         env:
           CONFIG_FILE: ${{ matrix.config }}
-          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
-          ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
           cp "${CONFIG_FILE}" zwrt/.config
-          if [ "${ENABLE_CCACHE}" = "true" ]; then
-            grep -q '^CONFIG_DEVEL=y' zwrt/.config || printf '\nCONFIG_DEVEL=y\n' >> zwrt/.config
-            grep -q '^CONFIG_CCACHE=y' zwrt/.config || printf 'CONFIG_CCACHE=y\n' >> zwrt/.config
-          else
-            sed -i '/^CONFIG_DEVEL=/d;/^CONFIG_CCACHE=/d' zwrt/.config
-          fi
-          if [ "${ALL_KMODS}" = "true" ]; then
-            echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
-          fi
+          grep -q '^CONFIG_DEVEL=y' zwrt/.config || printf '\nCONFIG_DEVEL=y\n' >> zwrt/.config
+          grep -q '^CONFIG_CCACHE=y' zwrt/.config || printf 'CONFIG_CCACHE=y\n' >> zwrt/.config
           cd zwrt
           make defconfig
 
@@ -207,17 +189,11 @@ jobs:
 
       - name: 编译固件
         working-directory: zwrt
-        env:
-          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
         run: |
-          if [ "${ENABLE_CCACHE}" = "true" ]; then
-            CCACHE_DIR="$PWD/.ccache" ccache -z || true
-          fi
+          CCACHE_DIR="$PWD/.ccache" ccache -z || true
           make -j$(nproc) || make -j1 V=s
-          if [ "${ENABLE_CCACHE}" = "true" ]; then
-            echo "===== ccache 命中率统计 ====="
-            CCACHE_DIR="$PWD/.ccache" ccache -s || true
-          fi
+          echo "===== ccache 命中率统计 ====="
+          CCACHE_DIR="$PWD/.ccache" ccache -s || true
 
       - name: 收集产物
         env:
