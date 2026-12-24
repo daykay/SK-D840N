@@ -158,6 +158,8 @@ prepare_overlay_and_feeds() {
 
 	mkdir -p files
 	cp -a "$SCRIPT_DIR/files/." files/
+	# 避免 Windows 检出的 CRLF 破坏 uci-defaults / apk 源配置
+	find files -type f -exec sed -i 's/\r$//' {} +
 
 	# Vantage 官方签名源密钥（校验哈希与 workflow 一致）
 	mkdir -p files/etc/apk/keys
@@ -478,6 +480,7 @@ build_target() {
 	log "开始编译 $target（$model）"
 	cd "$ZWRT_DIR"
 	cp "$SCRIPT_DIR/$config" .config
+	sed -i 's/\r$//' .config
 	grep -q '^CONFIG_DEVEL=y' .config || printf '\nCONFIG_DEVEL=y\n' >> .config
 	grep -q '^CONFIG_CCACHE=y' .config || printf 'CONFIG_CCACHE=y\n' >> .config
 	make defconfig

@@ -144,6 +144,9 @@ jobs:
           # 【自定义 rootfs 文件】首次启动自动选中 Vantage 主题
           mkdir -p files
           cp -a "$GITHUB_WORKSPACE/files/." files/
+          # 避免 CRLF 破坏 uci-defaults / apk 源配置
+          find files -type f -exec sed -i 's/\r$//' {} +
+          chmod +x files/etc/uci-defaults/zzzz-vantage-theme
 
           # 【Vantage 官方签名源密钥】用于固件内 apk 验证自定义源
           mkdir -p files/etc/apk/keys
@@ -176,6 +179,7 @@ jobs:
           CONFIG_FILE: ${{ matrix.config }}
         run: |
           cp "${CONFIG_FILE}" zwrt/.config
+          sed -i 's/\r$//' zwrt/.config
           grep -q '^CONFIG_DEVEL=y' zwrt/.config || printf '\nCONFIG_DEVEL=y\n' >> zwrt/.config
           grep -q '^CONFIG_CCACHE=y' zwrt/.config || printf 'CONFIG_CCACHE=y\n' >> zwrt/.config
           cd zwrt
