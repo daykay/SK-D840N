@@ -459,7 +459,7 @@ build_target() {
 	local config model target_dir image_prefix initramfs_suffix
 	case "$target" in
 		sk-d840n)
-			config="configs/my.config"
+			config="configs/sk-d840n.config"
 			model="skyworth_sk-d840n"
 			target_dir="zte/zx279133"
 			image_prefix="zwrt-zte-zx279133"

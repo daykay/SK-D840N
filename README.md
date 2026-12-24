@@ -6,7 +6,7 @@
 
 | 目标 key | 机型 | 平台 | 配置文件 | 固件 tag / model |
 | --- | --- | --- | --- | --- |
-| `sk-d840n` | Skyworth SK-D840N | `zte/zx279133` | `configs/my.config` | `skyworth_sk-d840n` |
+| `sk-d840n` | Skyworth SK-D840N | `zte/zx279133` | `configs/sk-d840n.config` | `skyworth_sk-d840n` |
 | `ac2100` | Xiaomi Mi Router AC2100 | `ramips/mt7621` | `configs/ac2100.config` | `xiaomi_mi-router-ac2100` |
 
 ## 目录结构
@@ -16,7 +16,7 @@
 ├── .github/workflows/build-firmware.yml  # GitHub Actions 云端构建流程
 ├── build.sh                              # Debian / Ubuntu 本地编译脚本
 ├── configs/
-│   ├── my.config                         # SK-D840N 精简编译配置
+│   ├── sk-d840n.config                   # SK-D840N 精简编译配置
 │   └── ac2100.config                     # AC2100 精简编译配置
 └── files/                                # 编译时覆盖到固件 rootfs 的自定义文件
     └── etc/
@@ -125,7 +125,7 @@ release/
 
 ## 配置维护说明
 
-- 编译配置为精简版 `.config`，仅保留实际生效的选项；新增或删除功能时直接修改 `configs/my.config` 或 `configs/ac2100.config`。
+- 编译配置为精简版 `.config`，仅保留实际生效的选项；新增或删除功能时直接修改 `configs/sk-d840n.config` 或 `configs/ac2100.config`。
 - 两个配置均已包含 `CONFIG_DEVEL=y` 与 `CONFIG_CCACHE=y`，云编译和本地脚本也会自动检查补全。
 - `files/` 目录会在编译前复制进上游 `zwrt/files/`，用于放置首次启动脚本、apk 源配置等；Vantage 签名公钥和 `fwupdate` 配置由构建流程自动生成。
 
