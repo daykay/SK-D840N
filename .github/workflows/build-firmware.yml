@@ -344,6 +344,20 @@ jobs:
           print(out.read_text(encoding="utf-8"))
           PY
 
+      - name: 删除旧 Release 与标签
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODEL: ${{ matrix.model }}
+        run: |
+          # 删除同型号的旧 Release 及标签（同时兼容旧版 型号-时间戳 标签）
+          old_tags=$(gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
+            | grep -E "^${MODEL}(-[0-9]{6}-[0-9]{4})?$" || true)
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "删除旧 Release: $tag"
+            gh release delete "$tag" --yes --cleanup-tag || true
+          done <<< "$old_tags"
+
       - name: 发布 GitHub 版本
         uses: softprops/action-gh-release@v2
         with:
