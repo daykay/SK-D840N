@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 #
-# ZWRT 全机型本地编译脚本（兼容 Debian / Ubuntu）
+# SK-D840N / AC2100 ZWRT 本地编译脚本（兼容 Debian / Ubuntu）
 # 参考 .github/workflows/build-firmware.yml：
-#   - 机型清单见 configs/targets.json，所有机型共用 configs/base.config，
-#     各机型在 configs/<key>.config 中选择目标设备，支持 FTTR 的机型开启 zte-fttrd
 #   - 每次运行都会拉取 fxfall/ZWRT next 最新提交并重置工作区
-#   - 复用 .ccache 与 dl 缓存，产物统一放入一个目录
-#   - 生成汇总发布说明，并自动创建 / 更新一个 GitHub Release（tag 为 ZWRT-BUILD-日期）
+#   - 编译 SK-D840N 与 AC2100 固件，复用 .ccache 与 dl 缓存
+#   - 生成产物与发布说明，并自动创建 / 更新 GitHub Releases（tag 为对应型号）
 #
 # 用法:
-#   ./build.sh [选项] [all|<key>...]     # 默认 all
+#   ./build.sh [选项] [all|sk-d840n|ac2100...]     # 默认 all
 #
 # 常用环境变量:
 #   GITHUB_TOKEN / GH_TOKEN   GitHub Token（release 权限）；也可先 gh auth login
@@ -23,10 +21,8 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-TARGETS_JSON="$SCRIPT_DIR/configs/targets.json"
 ZWRT_DIR="${ZWRT_DIR:-$HOME/ZWRT}"
 RELEASE_DIR="${RELEASE_DIR:-$SCRIPT_DIR/release}"
-NOTES_DIR="$RELEASE_DIR/.notes"
 UPSTREAM_REPO="${UPSTREAM_REPO:-https://github.com/fxfall/ZWRT.git}"
 UPSTREAM_REF="${UPSTREAM_REF:-next}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 1)}"
@@ -37,18 +33,14 @@ export CCACHE_COMPILERCHECK="${CCACHE_COMPILERCHECK:-content}"
 export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-file_macro,locale,time_macros}"
 export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
 
-declare -A T_NAME T_BASE T_CONFIG T_MODEL T_TARGET_DIR T_IMAGE_PREFIX
-declare -A T_SYSUPGRADE T_INITRAMFS_SUFFIX T_FTTR
-TARGET_KEYS=()
-RELEASE_FILES=()
-
 usage() {
 	cat <<'EOF'
 用法: ./build.sh [选项] [目标...]
 
 目标:
-  all        编译 configs/targets.json 中的全部机型（默认）
-  <key>      仅编译指定机型 key（如 sk-d840n、g7615av5、ac2100）
+  all        编译全部目标（默认）
+  sk-d840n   仅编译 Skyworth SK-D840N
+  ac2100     仅编译 Xiaomi Mi Router AC2100
 
 选项:
   -j, --jobs N   并行编译任务数（默认 nproc）
@@ -88,51 +80,6 @@ detect_repo_slug() {
 		-e 's#^git@github\.com:##' \
 		-e 's#^ssh://git@github\.com/##' \
 		-e 's#/$##'
-}
-
-load_targets() {
-	[[ -f "$TARGETS_JSON" ]] || die "缺少机型清单: $TARGETS_JSON"
-	command -v python3 >/dev/null 2>&1 || die "缺少 python3，无法读取机型清单"
-	local k name base cfg model target_dir image_prefix sysup initramfs fttr
-	# 使用 | 而非制表符分隔：IFS 为空白字符时 read 会合并连续的空字段（如 AC2100 的 base 为空）
-	while IFS='|' read -r k name base cfg model target_dir image_prefix sysup initramfs fttr; do
-		[[ -n "$k" ]] || continue
-		TARGET_KEYS+=("$k")
-		T_NAME["$k"]="$name"
-		T_BASE["$k"]="$base"
-		T_CONFIG["$k"]="$cfg"
-		T_MODEL["$k"]="$model"
-		T_TARGET_DIR["$k"]="$target_dir"
-		T_IMAGE_PREFIX["$k"]="$image_prefix"
-		T_SYSUPGRADE["$k"]="$sysup"
-		T_INITRAMFS_SUFFIX["$k"]="$initramfs"
-		T_FTTR["$k"]="$fttr"
-		[[ -f "$SCRIPT_DIR/$cfg" ]] || die "缺少机型配置文件: $cfg"
-		[[ -z "$base" || -f "$SCRIPT_DIR/$base" ]] || die "缺少通用配置文件: $base"
-	done < <(python3 - "$TARGETS_JSON" <<'PY'
-import json
-import sys
-
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-for t in data["targets"]:
-    fields = [
-        t["key"],
-        t["name"],
-        t.get("base", ""),
-        t["config"],
-        t["model"],
-        t["target_dir"],
-        t["image_prefix"],
-        "true" if t.get("sysupgrade") else "false",
-        t["initramfs_suffix"],
-        "true" if t.get("fttr") else "false",
-    ]
-    assert all("|" not in str(f) for f in fields), t["key"]
-    print("|".join(str(f) for f in fields))
-PY
-)
-	[[ ${#TARGET_KEYS[@]} -gt 0 ]] || die "机型清单为空: $TARGETS_JSON"
-	RELEASE_TAG_PREFIX="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("release_tag_prefix", "ZWRT-BUILD"))' "$TARGETS_JSON")"
 }
 
 ensure_deps() {
@@ -235,27 +182,21 @@ prepare_overlay_and_feeds() {
 }
 
 generate_release_notes() {
-	local key="$1" out_dir="$2" model="$3" target_dir="$4" image_prefix="$5"
-	local initramfs_suffix="$6" rev="$7" has_sysupgrade="$8"
-	local build_time pkg_count notes_file meta_file
+	local out_dir="$1" model="$2" target_dir="$3" image_prefix="$4"
+	local initramfs_suffix="$5" rev="$6"
+	local build_time pkg_count
 	build_time="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')"
-	pkg_count="$(grep -c . "$out_dir/packages-${model}.txt" || true)"
-	notes_file="$NOTES_DIR/${key}.md"
-	meta_file="$NOTES_DIR/${key}.json"
+	pkg_count="$(grep -c . "$out_dir/packages-${model}.txt")"
 
-	TARGET_KEY="$key" \
 	TARGET_MODEL="$model" \
 	TARGET_DIR="$target_dir" \
 	IMAGE_PREFIX="$image_prefix" \
 	INITRAMFS_SUFFIX="$initramfs_suffix" \
 	FW_REV="$rev" \
-	HAS_SYSUPGRADE="$has_sysupgrade" \
 	STAMP="$STAMP" \
 	BUILD_TIME="$build_time" \
 	PKG_COUNT="$pkg_count" \
 	OUT_DIR="$out_dir" \
-	NOTES_FILE="$notes_file" \
-	META_FILE="$meta_file" \
 	ZWRT_PATH="$ZWRT_DIR" \
 	REPO_SLUG="${GITHUB_REPO:-local/unknown}" \
 	CFG_SHA="$CFG_SHA" \
@@ -266,7 +207,6 @@ import os
 import pathlib
 import re
 
-key = os.environ["TARGET_KEY"]
 model = os.environ["TARGET_MODEL"]
 target_dir = os.environ["TARGET_DIR"]
 image_prefix = os.environ["IMAGE_PREFIX"]
@@ -275,7 +215,6 @@ rev = os.environ.get("FW_REV", "")
 stamp = os.environ.get("STAMP", "")
 build_time = os.environ.get("BUILD_TIME", "")
 pkg_count = os.environ.get("PKG_COUNT", "0")
-has_sysupgrade = os.environ.get("HAS_SYSUPGRADE") == "true"
 out_dir = pathlib.Path(os.environ["OUT_DIR"])
 zwrt_dir = pathlib.Path(os.environ["ZWRT_PATH"])
 repo = os.environ.get("REPO_SLUG", "")
@@ -287,7 +226,7 @@ manifest_lines = [line.strip() for line in manifest_path.read_text(encoding="utf
 installed = [line.split(" - ", 1)[0].strip() for line in manifest_lines]
 
 profiles_path = zwrt_dir / "bin" / "targets" / target_dir / "profiles.json"
-profile = json.loads(profiles_path.read_text(encoding="utf-8")) if profiles_path.is_file() else {}
+profile = json.loads(profiles_path.read_text(encoding="utf-8"))
 version_number = profile.get("version_number") or "25.12-SNAPSHOT"
 default_pkgs = set(profile.get("default_packages", []))
 dev = profile.get("profiles", {}).get(model, {})
@@ -323,7 +262,7 @@ sysup = f"{image_prefix}-{model}-squashfs-sysupgrade-{rev}.bin"
 initramfs = f"{image_prefix}-{model}-{initramfs_suffix}"
 
 lines = [
-    f"## {model}",
+    f"# ZWRT 固件 · {model}",
     "",
     "| 项目 | 值 |",
     "| --- | --- |",
@@ -337,103 +276,29 @@ lines = [
     f"| 配置仓库 | `{repo}@{cfg_sha}` |",
     "| 触发方式 | 本地编译 |",
     "",
-    "### 编入的插件",
+    "## 编入的插件",
     "",
     f"- **插件清单**：{fmt(plugins)}",
     f"- **LuCI 界面**：{fmt(luci_ui)}",
     f"- **完整包清单**：附件 `packages-{model}.txt`（{pkg_count} 项，含机型默认包）",
     "",
-    "### 产物说明",
+    "## 产物说明",
     "",
-]
-if has_sysupgrade:
-    lines.append(f"- `{sysup}`：系统内升级用")
-lines.append(f"- `{initramfs}`：initramfs 引导镜像（首次刷入 / 救援用）")
-lines += [
+    f"- `{sysup}`：系统内升级用",
+    f"- `{initramfs}`：initramfs 引导镜像（首次刷入 / 救援用）",
     "",
     "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。",
     "",
 ]
 
-note = pathlib.Path(os.environ["NOTES_FILE"])
-note.write_text("\n".join(lines), encoding="utf-8")
-meta = {
-    "key": key,
-    "model": model,
-    "target_dir": target_dir,
-    "image_prefix": image_prefix,
-    "initramfs_suffix": initramfs_suffix,
-    "has_sysupgrade": has_sysupgrade,
-    "sysupgrade": sysup if has_sysupgrade else "",
-    "initramfs": initramfs,
-    "manifest": f"packages-{model}.txt",
-    "revision": rev,
-    "notes": str(note),
-}
-pathlib.Path(os.environ["META_FILE"]).write_text(
-    json.dumps(meta, ensure_ascii=False), encoding="utf-8"
-)
-PY
-}
-
-combine_release_notes() {
-	local out="$RELEASE_DIR/release-notes.md"
-	RELEASE_TAG="$RELEASE_TAG" \
-	NOTES_DIR="$NOTES_DIR" \
-	OUT_NOTES="$out" \
-	REPO_SLUG="${GITHUB_REPO:-local/unknown}" \
-	CFG_SHA="$CFG_SHA" \
-	python3 - <<'PY'
-import json
-import os
-import pathlib
-from datetime import datetime
-from zoneinfo import ZoneInfo
-
-notes_dir = pathlib.Path(os.environ["NOTES_DIR"])
-metas = sorted(
-    (json.loads(p.read_text(encoding="utf-8")) for p in notes_dir.glob("*.json")),
-    key=lambda m: m["key"],
-)
-build_time = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
-tag = os.environ["RELEASE_TAG"]
-repo = os.environ.get("REPO_SLUG", "")
-cfg_sha = os.environ.get("CFG_SHA", "")
-
-lines = [
-    f"# ZWRT 固件合集 · {tag}",
-    "",
-    "| 项目 | 值 |",
-    "| --- | --- |",
-    f"| 发布标签 | `{tag}` |",
-    f"| 机型数量 | {len(metas)} 款 |",
-    f"| 编译时间 | {build_time} |",
-    f"| 配置仓库 | `{repo}@{cfg_sha}` |",
-    "| 触发方式 | 本地编译 |",
-    "",
-    "## 机型与产物总览",
-    "",
-    "| 机型 | 系统升级包 | 内存版镜像 | 包清单 |",
-    "| --- | --- | --- | --- |",
-]
-for m in metas:
-    lines.append(
-        f"| `{m['model']}` | `{m['sysupgrade']}` | `{m['initramfs']}` | `{m['manifest']}` |"
-    )
-lines += ["", "## 各机型详情", ""]
-for m in metas:
-    note = pathlib.Path(m["notes"])
-    if note.is_file():
-        lines.append(note.read_text(encoding="utf-8").rstrip())
-        lines.append("")
-
-out = pathlib.Path(os.environ["OUT_NOTES"])
+out = out_dir / "release-notes.md"
 out.write_text("\n".join(lines), encoding="utf-8")
 print(out.read_text(encoding="utf-8"))
 PY
 }
 
 cleanup_old_releases() {
+	local model="$1"
 	local api="https://api.github.com"
 	local auth=(
 		-H "Authorization: Bearer ${GITHUB_AUTH_TOKEN}"
@@ -445,7 +310,7 @@ cleanup_old_releases() {
 	tmp="$(mktemp -d)"
 	resp="$tmp/releases.json"
 
-	log "清理旧的 ZWRT-BUILD Release 与标签"
+	log "清理同型号旧 Release 与标签: $model"
 	code="$(curl -sS -o "$resp" -w '%{http_code}' "${auth[@]}" \
 		"$api/repos/$GITHUB_REPO/releases?per_page=100" || true)"
 	if [[ "$code" != "200" ]]; then
@@ -467,14 +332,13 @@ cleanup_old_releases() {
 		else
 			warn "删除旧 Release $rtag 失败（HTTP $rcode）"
 		fi
-	done < <(python3 - "$resp" "$RELEASE_TAG_PREFIX" <<'PY'
+	done < <(python3 - "$resp" "$model" <<'PY'
 import json
 import re
 import sys
 
 releases = json.load(open(sys.argv[1], encoding="utf-8"))
-prefix = re.escape(sys.argv[2])
-pat = re.compile(rf"^{prefix}-[0-9]{{8}}$|^((skyworth_sk-d840n|xiaomi_mi-router-ac2100)(-[0-9]{{6}}-[0-9]{{4}})?)$")
+pat = re.compile(r"^%s(-[0-9]{6}-[0-9]{4})?$" % re.escape(sys.argv[2]))
 for rel in releases:
     tag = rel.get("tag_name", "")
     if pat.match(tag):
@@ -591,17 +455,31 @@ PY
 }
 
 build_target() {
-	local key="$1"
-	local name="${T_NAME[$key]}" base="${T_BASE[$key]}" cfg="${T_CONFIG[$key]}"
-	local model="${T_MODEL[$key]}" target_dir="${T_TARGET_DIR[$key]}"
-	local image_prefix="${T_IMAGE_PREFIX[$key]}" expect_sysup="${T_SYSUPGRADE[$key]}"
-	local initramfs_suffix="${T_INITRAMFS_SUFFIX[$key]}" fttr="${T_FTTR[$key]}"
+	local target="$1"
+	local config model target_dir image_prefix initramfs_suffix
+	case "$target" in
+		sk-d840n)
+			config="configs/sk-d840n.config"
+			model="skyworth_sk-d840n"
+			target_dir="zte/zx279133"
+			image_prefix="zwrt-zte-zx279133"
+			initramfs_suffix="initramfs.itb"
+			;;
+		ac2100)
+			config="configs/ac2100.config"
+			model="xiaomi_mi-router-ac2100"
+			target_dir="ramips/mt7621"
+			image_prefix="zwrt-ramips-mt7621"
+			initramfs_suffix="initramfs-kernel.bin"
+			;;
+		*)
+			die "未知目标: $target"
+			;;
+	esac
 
-	log "开始编译 $key（$name / $model，FTTR=$fttr）"
+	log "开始编译 $target（$model）"
 	cd "$ZWRT_DIR"
-	: > .config
-	[[ -z "$base" ]] || cat "$SCRIPT_DIR/$base" >> .config
-	cat "$SCRIPT_DIR/$cfg" >> .config
+	cp "$SCRIPT_DIR/$config" .config
 	sed -i 's/\r$//' .config
 	grep -q '^CONFIG_DEVEL=y' .config || printf '\nCONFIG_DEVEL=y\n' >> .config
 	grep -q '^CONFIG_CCACHE=y' .config || printf 'CONFIG_CCACHE=y\n' >> .config
@@ -629,38 +507,35 @@ build_target() {
 		-name "zwrt-*-${model}-${initramfs_suffix}" -print -quit)"
 	manifest_src="$(find "$target_path" -type f \
 		-name "zwrt-*-${model}.manifest" -print -quit)"
-	[[ -n "$initramfs_src" ]] || die "[$key] 未找到 initramfs 镜像"
-	if [[ -z "$sysupgrade_src" && "$expect_sysup" == "true" ]]; then
-		die "[$key] 未找到 sysupgrade 镜像"
-	fi
+	[[ -n "$sysupgrade_src" ]] || die "未找到 sysupgrade 镜像"
+	[[ -n "$initramfs_src" ]] || die "未找到 initramfs 镜像"
+	[[ -n "$manifest_src" ]] || die "未找到软件包清单"
 
-	local has_sysupgrade=false
-	if [[ -n "$sysupgrade_src" ]]; then
-		local sysupgrade_out="$RELEASE_DIR/${image_prefix}-${model}-squashfs-sysupgrade-${rev}.bin"
-		cp -v "$sysupgrade_src" "$sysupgrade_out"
-		RELEASE_FILES+=("$sysupgrade_out")
-		has_sysupgrade=true
-	fi
-	local initramfs_out="$RELEASE_DIR/${image_prefix}-${model}-${initramfs_suffix}"
-	local manifest_out="$RELEASE_DIR/packages-${model}.txt"
+	local out_dir="$RELEASE_DIR/$model"
+	rm -rf "$out_dir"
+	mkdir -p "$out_dir"
+	local sysupgrade_out="$out_dir/${image_prefix}-${model}-squashfs-sysupgrade-${rev}.bin"
+	local initramfs_out="$out_dir/${image_prefix}-${model}-${initramfs_suffix}"
+	local manifest_out="$out_dir/packages-${model}.txt"
+	cp -v "$sysupgrade_src" "$sysupgrade_out"
 	cp -v "$initramfs_src" "$initramfs_out"
-	RELEASE_FILES+=("$initramfs_out")
-	if [[ -n "$manifest_src" ]]; then
-		cp -v "$manifest_src" "$manifest_out"
-	else
-		warn "[$key] 未找到软件包清单，生成空清单"
-		: > "$manifest_out"
-	fi
-	RELEASE_FILES+=("$manifest_out")
-	log "固件版本: $rev，产物目录: $RELEASE_DIR"
+	cp -v "$manifest_src" "$manifest_out"
+	log "固件版本: $rev，产物目录: $out_dir"
 
-	generate_release_notes "$key" "$RELEASE_DIR" "$model" "$target_dir" "$image_prefix" \
-		"$initramfs_suffix" "$rev" "$has_sysupgrade"
+	generate_release_notes "$out_dir" "$model" "$target_dir" "$image_prefix" \
+		"$initramfs_suffix" "$rev"
+
+	if [[ $DO_UPLOAD -eq 1 ]]; then
+		cleanup_old_releases "$model"
+		upload_release "$model" "固件 ${model} ${STAMP}" \
+			"$out_dir/release-notes.md" \
+			"$sysupgrade_out" "$initramfs_out" "$manifest_out"
+	else
+		log "已跳过 Release 上传（--no-upload）"
+	fi
 }
 
 # -------------------- 参数解析 --------------------
-load_targets
-
 REQ_TARGETS=()
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -681,17 +556,12 @@ while [[ $# -gt 0 ]]; do
 			SKIP_DEPS=1
 			shift
 			;;
-		all)
-			REQ_TARGETS+=("all")
+		all|sk-d840n|ac2100)
+			REQ_TARGETS+=("$1")
 			shift
 			;;
 		*)
-			if [[ -v T_NAME["$1"] ]]; then
-				REQ_TARGETS+=("$1")
-				shift
-			else
-				die "未知参数/机型: $1（使用 --help 查看用法）"
-			fi
+			die "未知参数: $1（使用 --help 查看用法）"
 			;;
 	esac
 done
@@ -710,9 +580,8 @@ add_target() {
 }
 for t in "${REQ_TARGETS[@]}"; do
 	if [[ "$t" == "all" ]]; then
-		for k in "${TARGET_KEYS[@]}"; do
-			add_target "$k"
-		done
+		add_target sk-d840n
+		add_target ac2100
 	else
 		add_target "$t"
 	fi
@@ -721,7 +590,7 @@ done
 # -------------------- GitHub 仓库与认证 --------------------
 GITHUB_REPO="${GITHUB_REPOSITORY:-$(detect_repo_slug || true)}"
 if [[ -n "$GITHUB_REPO" && ! "$GITHUB_REPO" =~ ^[^/]+/[^/]+$ ]]; then
-	die "无法识别 GITHUB_REPOSITORY: $GITHUB_REPOSITORY"
+	die "无法识别 GITHUB_REPOSITORY: $GITHUB_REPO"
 fi
 if [[ $DO_UPLOAD -eq 1 ]]; then
 	[[ -n "$GITHUB_REPO" ]] || die "无法确定 GitHub 仓库，请设置 GITHUB_REPOSITORY=owner/repo"
@@ -741,23 +610,10 @@ CFG_SHA="$(git -C "$SCRIPT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo unk
 ensure_deps
 fetch_upstream
 STAMP="$(TZ='Asia/Shanghai' date +'%y%m%d-%H%M')"
-BUILD_DATE="$(TZ='Asia/Shanghai' date +'%Y%m%d')"
-RELEASE_TAG="${RELEASE_TAG_PREFIX}-${BUILD_DATE}"
 prepare_overlay_and_feeds
-mkdir -p "$RELEASE_DIR" "$NOTES_DIR"
 
 for target in "${TARGETS[@]}"; do
 	build_target "$target"
 done
 
-combine_release_notes
-
-if [[ $DO_UPLOAD -eq 1 ]]; then
-	cleanup_old_releases
-	upload_release "$RELEASE_TAG" "ZWRT-BUILD-${BUILD_DATE}" \
-		"$RELEASE_DIR/release-notes.md" "${RELEASE_FILES[@]}"
-else
-	log "已跳过 Release 上传（--no-upload）"
-fi
-
-log "全部完成（targets: ${#TARGETS[@]}，Release tag: ${RELEASE_TAG}）"
+log "全部完成（targets: ${TARGETS[*]}）"

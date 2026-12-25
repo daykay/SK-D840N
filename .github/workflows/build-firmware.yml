@@ -8,8 +8,12 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: "编译目标 key（逗号分隔；all 或留空表示编译全部机型）"
-        type: string
+        description: "编译目标"
+        type: choice
+        options:
+          - all
+          - sk-d840n
+          - ac2100
         default: "all"
 
 permissions:
@@ -20,14 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
-      release_tag: ${{ steps.set.outputs.release_tag }}
-      release_date: ${{ steps.set.outputs.release_date }}
-      count: ${{ steps.set.outputs.count }}
     steps:
-      - name: 检出配置仓库
-        uses: actions/checkout@v4
-
-      - name: 生成编译矩阵与发布标签
+      - name: 生成编译矩阵
         id: set
         env:
           TARGETS: ${{ inputs.targets || 'all' }}
@@ -35,29 +33,36 @@ jobs:
           python3 - <<'PY'
           import json
           import os
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
 
-          data = json.load(open("configs/targets.json", encoding="utf-8"))
-          targets = data["targets"]
-          by_key = {t["key"]: t for t in targets}
-          selected = (os.environ.get("TARGETS") or "all").strip()
-          if selected.lower() in ("", "all"):
-              included = targets
+          targets = {
+              "sk-d840n": {
+                  "key": "sk-d840n",
+                  "config": "configs/sk-d840n.config",
+                  "model": "skyworth_sk-d840n",
+                  "target_dir": "zte/zx279133",
+                  "image_prefix": "zwrt-zte-zx279133",
+                  "initramfs_suffix": "initramfs.itb",
+              },
+              "ac2100": {
+                  "key": "ac2100",
+                  "config": "configs/ac2100.config",
+                  "model": "xiaomi_mi-router-ac2100",
+                  "target_dir": "ramips/mt7621",
+                  "image_prefix": "zwrt-ramips-mt7621",
+                  "initramfs_suffix": "initramfs-kernel.bin",
+              },
+          }
+
+          selected = os.environ.get("TARGETS", "all") or "all"
+          if selected == "all":
+              included = list(targets.values())
+          elif selected in targets:
+              included = [targets[selected]]
           else:
-              keys = [k.strip() for k in selected.split(",") if k.strip()]
-              unknown = [k for k in keys if k not in by_key]
-              if unknown:
-                  raise SystemExit("未知编译目标: " + ", ".join(unknown))
-              included = [by_key[k] for k in keys]
+              raise SystemExit(f"未知编译目标: {selected}")
 
-          date = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
-          tag = f"{data.get('release_tag_prefix', 'ZWRT-BUILD')}-{date}"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write("matrix=" + json.dumps({"include": included}) + "\n")
-              f.write(f"release_tag={tag}\n")
-              f.write(f"release_date={date}\n")
-              f.write(f"count={len(included)}\n")
           PY
 
   build:
@@ -71,7 +76,7 @@ jobs:
       # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: file_macro,locale,time_macros
-      # 每个目标各自缓存，单份上限 2G，避免超出 GitHub 仓库免费 10 GB 缓存总额
+      # 两个目标各自缓存，单份上限 2G，避免超出 GitHub 仓库免费 10 GB 缓存总额
       CCACHE_MAXSIZE: 2G
 
     steps:
@@ -114,6 +119,7 @@ jobs:
           echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
           echo "stamp=${STAMP}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=${MODEL}-${STAMP}" >> "$GITHUB_OUTPUT"
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
       - name: 恢复 ccache 与 dl 缓存
@@ -122,9 +128,9 @@ jobs:
           path: |
             zwrt/.ccache
             zwrt/dl
-          key: zwrt-ccache-${{ matrix.key }}-${{ hashFiles(matrix.base, matrix.config) }}-${{ github.run_id }}
+          key: zwrt-ccache-${{ matrix.key }}-${{ hashFiles(matrix.config) }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-ccache-${{ matrix.key }}-${{ hashFiles(matrix.base, matrix.config) }}-
+            zwrt-ccache-${{ matrix.key }}-${{ hashFiles(matrix.config) }}-
             zwrt-ccache-${{ matrix.key }}-
             zwrt-ccache-
 
@@ -170,13 +176,9 @@ jobs:
 
       - name: 应用 .config
         env:
-          BASE_CONFIG: ${{ matrix.base }}
           CONFIG_FILE: ${{ matrix.config }}
         run: |
-          : > zwrt/.config
-          for f in "${BASE_CONFIG}" "${CONFIG_FILE}"; do
-            [ -n "$f" ] && cat "$f" >> zwrt/.config
-          done
+          cp "${CONFIG_FILE}" zwrt/.config
           sed -i 's/\r$//' zwrt/.config
           grep -q '^CONFIG_DEVEL=y' zwrt/.config || printf '\nCONFIG_DEVEL=y\n' >> zwrt/.config
           grep -q '^CONFIG_CCACHE=y' zwrt/.config || printf 'CONFIG_CCACHE=y\n' >> zwrt/.config
@@ -199,17 +201,12 @@ jobs:
 
       - name: 收集产物
         env:
-          TARGET_KEY: ${{ matrix.key }}
-          TARGET_NAME: ${{ matrix.name }}
           MODEL: ${{ matrix.model }}
           TARGET_DIR: ${{ matrix.target_dir }}
           IMAGE_PREFIX: ${{ matrix.image_prefix }}
           INITRAMFS_SUFFIX: ${{ matrix.initramfs_suffix }}
-          EXPECT_SYSUPGRADE: ${{ matrix.sysupgrade }}
-          FTTR: ${{ matrix.fttr }}
         run: |
           set -euo pipefail
-          mkdir -p firmware notes
           TARGET_PATH="zwrt/bin/targets/${TARGET_DIR}"
           # 与固件内 DISTRIB_REVISION 一致，例如 r38909-18b484bb2e
           REV=$(cat "${TARGET_PATH}/version.buildinfo" 2>/dev/null | head -n1 | tr -d '\r')
@@ -224,27 +221,19 @@ jobs:
             -name "zwrt-*-${MODEL}-${INITRAMFS_SUFFIX}" -print -quit)
           MANIFEST_SRC=$(find "${TARGET_PATH}" -type f \
             -name "zwrt-*-${MODEL}.manifest" -print -quit)
+          [ -n "$SYSUPGRADE_SRC" ] || { echo "未找到 sysupgrade 镜像" >&2; exit 1; }
           [ -n "$INITRAMFS_SRC" ] || { echo "未找到 initramfs 镜像" >&2; exit 1; }
-          if [ -z "$SYSUPGRADE_SRC" ] && [ "$EXPECT_SYSUPGRADE" = "true" ]; then
-            echo "未找到 sysupgrade 镜像" >&2
-            exit 1
-          fi
+          [ -n "$MANIFEST_SRC" ] || { echo "未找到软件包清单" >&2; exit 1; }
+          mkdir -p release
           # 文件名以 -r<提交数>-<hash>.bin 结尾，供 luci-app-fwupdate 识别并比较版本
-          if [ -n "$SYSUPGRADE_SRC" ]; then
-            cp -v "$SYSUPGRADE_SRC" "firmware/${IMAGE_PREFIX}-${MODEL}-squashfs-sysupgrade-${REV}.bin"
-          fi
-          cp -v "$INITRAMFS_SRC" "firmware/${IMAGE_PREFIX}-${MODEL}-${INITRAMFS_SUFFIX}"
-          if [ -n "$MANIFEST_SRC" ]; then
-            cp -v "$MANIFEST_SRC" "firmware/packages-${MODEL}.txt"
-          else
-            : > "firmware/packages-${MODEL}.txt"
-          fi
+          cp -v "$SYSUPGRADE_SRC" "release/${IMAGE_PREFIX}-${MODEL}-squashfs-sysupgrade-${REV}.bin"
+          cp -v "$INITRAMFS_SRC" "release/${IMAGE_PREFIX}-${MODEL}-${INITRAMFS_SUFFIX}"
+          cp -v "$MANIFEST_SRC" "release/packages-${MODEL}.txt"
           echo "Firmware revision: ${REV}"
-          ls -lh firmware/
+          ls -lh release/
 
-      - name: 生成机型发布说明
+      - name: 生成发布说明
         env:
-          TARGET_KEY: ${{ matrix.key }}
           TARGET_MODEL: ${{ matrix.model }}
           TARGET_DIR: ${{ matrix.target_dir }}
           IMAGE_PREFIX: ${{ matrix.image_prefix }}
@@ -261,7 +250,7 @@ jobs:
             echo "无法获取有效的固件版本号 (${REV:-empty})" >&2
             exit 1
           }
-          PKG_COUNT=$(grep -c . "firmware/packages-${TARGET_MODEL}.txt" || true)
+          PKG_COUNT=$(grep -c . "release/packages-${TARGET_MODEL}.txt")
           BUILD_TIME=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')
           export FW_REV="$REV" PKG_COUNT BUILD_TIME
           python3 - <<'PY'
@@ -270,7 +259,6 @@ jobs:
           import pathlib
           import re
 
-          key = os.environ["TARGET_KEY"]
           model = os.environ["TARGET_MODEL"]
           target_dir = os.environ["TARGET_DIR"]
           image_prefix = os.environ["IMAGE_PREFIX"]
@@ -280,13 +268,12 @@ jobs:
           build_time = os.environ.get("BUILD_TIME", "")
           pkg_count = os.environ.get("PKG_COUNT", "0")
 
-          out_dir = pathlib.Path("firmware")
-          manifest_path = out_dir / f"packages-{model}.txt"
+          manifest_path = pathlib.Path(f"release/packages-{model}.txt")
           manifest_lines = [line.strip() for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
           installed = [line.split(" - ", 1)[0].strip() for line in manifest_lines]
 
           profiles_path = pathlib.Path(f"zwrt/bin/targets/{target_dir}/profiles.json")
-          profile = json.loads(profiles_path.read_text(encoding="utf-8")) if profiles_path.is_file() else {}
+          profile = json.loads(profiles_path.read_text(encoding="utf-8"))
           version_number = profile.get("version_number") or "25.12-SNAPSHOT"
           default_pkgs = set(profile.get("default_packages", []))
           dev = profile.get("profiles", {}).get(model, {})
@@ -325,10 +312,9 @@ jobs:
           version = f"{version_number}-{stamp}"
           sysup = f"{image_prefix}-{model}-squashfs-sysupgrade-{rev}.bin"
           initramfs = f"{image_prefix}-{model}-{initramfs_suffix}"
-          has_sysup = (out_dir / sysup).is_file()
 
           lines = [
-              f"## {model}",
+              f"# ZWRT 固件 · {model}",
               "",
               "| 项目 | 值 |",
               "| --- | --- |",
@@ -342,140 +328,44 @@ jobs:
               f"| 配置仓库 | `{repo}@{cfg_sha}` |",
               f"| 触发方式 | {trigger} |",
               "",
-              "### 编入的插件",
+              "## 编入的插件",
               "",
               f"- **插件清单**：{fmt(plugins)}",
               f"- **LuCI 界面**：{fmt(luci_ui)}",
               f"- **完整包清单**：附件 `packages-{model}.txt`（{pkg_count} 项，含机型默认包）",
               "",
-              "### 产物说明",
+              "## 产物说明",
               "",
-          ]
-          if has_sysup:
-              lines.append(f"- `{sysup}`：系统内升级用")
-          lines.append(f"- `{initramfs}`：initramfs 引导镜像（首次刷入 / 救援用）")
-          lines += [
+              f"- `{sysup}`：系统内升级用",
+              f"- `{initramfs}`：initramfs 引导镜像（首次刷入 / 救援用）",
               "",
               "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。",
               "",
           ]
 
-          note = pathlib.Path("notes") / f"{key}.md"
-          note.write_text("\n".join(lines), encoding="utf-8")
-          meta = {
-              "key": key,
-              "model": model,
-              "target_dir": target_dir,
-              "image_prefix": image_prefix,
-              "initramfs_suffix": initramfs_suffix,
-              "has_sysupgrade": has_sysup,
-              "sysupgrade": sysup if has_sysup else "",
-              "initramfs": initramfs,
-              "manifest": f"packages-{model}.txt",
-              "revision": rev,
-              "notes": str(note),
-          }
-          (pathlib.Path("notes") / f"{key}.json").write_text(
-              json.dumps(meta, ensure_ascii=False), encoding="utf-8"
-          )
-          print(note.read_text(encoding="utf-8"))
-          PY
-
-      - name: 上传构建产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: firmware-${{ matrix.key }}
-          path: |
-            firmware/
-            notes/
-          if-no-files-found: error
-
-  release:
-    needs: [prepare, build]
-    runs-on: ubuntu-latest
-    steps:
-      - name: 下载并合并所有机型产物
-        uses: actions/download-artifact@v4
-        with:
-          pattern: firmware-*
-          path: dist
-          merge-multiple: true
-
-      - name: 生成统一发布说明
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          BUILD_DATE: ${{ needs.prepare.outputs.release_date }}
-          TOTAL: ${{ needs.prepare.outputs.count }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
-
-          dist = pathlib.Path("dist")
-          metas = sorted(
-              (json.loads(p.read_text(encoding="utf-8")) for p in (dist / "notes").glob("*.json")),
-              key=lambda m: m["key"],
-          )
-          build_time = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
-          event = os.environ.get("EVENT_NAME", "")
-          trigger = "定时自动编译" if event == "schedule" else "手动触发"
-          repo = os.environ.get("GITHUB_REPOSITORY", "")
-          cfg_sha = os.environ.get("GITHUB_SHA", "")[:7]
-          total = os.environ.get("TOTAL", str(len(metas)))
-          tag = os.environ.get("RELEASE_TAG", "")
-
-          lines = [
-              f"# ZWRT 固件合集 · {tag}",
-              "",
-              "| 项目 | 值 |",
-              "| --- | --- |",
-              f"| 发布标签 | `{tag}` |",
-              f"| 机型数量 | {total} 款 |",
-              f"| 编译时间 | {build_time} |",
-              f"| 配置仓库 | `{repo}@{cfg_sha}` |",
-              f"| 触发方式 | {trigger} (run #{os.environ.get('GITHUB_RUN_NUMBER', '')}) |",
-              "",
-              "## 机型与产物总览",
-              "",
-              "| 机型 | 系统升级包 | 内存版镜像 | 包清单 |",
-              "| --- | --- | --- | --- |",
-          ]
-          for m in metas:
-              lines.append(
-                  f"| `{m['model']}` | `{m['sysupgrade']}` | `{m['initramfs']}` | `{m['manifest']}` |"
-              )
-          lines += ["", "## 各机型详情", ""]
-          for m in metas:
-              note = dist / m["notes"]
-              if note.is_file():
-                  lines.append(note.read_text(encoding="utf-8").rstrip())
-                  lines.append("")
-
           out = pathlib.Path("release-notes.md")
           out.write_text("\n".join(lines), encoding="utf-8")
-          print(f"共合并 {len(metas)} 个机型，产物 {len(list((dist / 'firmware').iterdir()))} 个")
+          print(out.read_text(encoding="utf-8"))
           PY
 
-      - name: 删除旧 ZWRT-BUILD Release 与标签
+      - name: 删除旧 Release 与标签
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODEL: ${{ matrix.model }}
         run: |
+          # 删除同型号的旧 Release 及标签（同时兼容旧版 型号-时间戳 标签）
           old_tags=$(gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
-            | grep -E '^ZWRT-BUILD-[0-9]{8}$' || true)
+            | grep -E "^${MODEL}(-[0-9]{6}-[0-9]{4})?$" || true)
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
             echo "删除旧 Release: $tag"
             gh release delete "$tag" --yes --cleanup-tag || true
           done <<< "$old_tags"
 
-      - name: 发布统一 GitHub Release
+      - name: 发布 GitHub 版本
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.prepare.outputs.release_tag }}
-          name: "ZWRT-BUILD-${{ needs.prepare.outputs.release_date }}"
+          tag_name: ${{ matrix.model }}
+          name: "固件 ${{ steps.zwrt.outputs.model }} ${{ steps.zwrt.outputs.stamp }}"
           body_path: release-notes.md
-          files: dist/firmware/*
+          files: release/*
