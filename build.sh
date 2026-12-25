@@ -94,7 +94,8 @@ load_targets() {
 	[[ -f "$TARGETS_JSON" ]] || die "缺少机型清单: $TARGETS_JSON"
 	command -v python3 >/dev/null 2>&1 || die "缺少 python3，无法读取机型清单"
 	local k name base cfg model target_dir image_prefix sysup initramfs fttr
-	while IFS=$'\t' read -r k name base cfg model target_dir image_prefix sysup initramfs fttr; do
+	# 使用 | 而非制表符分隔：IFS 为空白字符时 read 会合并连续的空字段（如 AC2100 的 base 为空）
+	while IFS='|' read -r k name base cfg model target_dir image_prefix sysup initramfs fttr; do
 		[[ -n "$k" ]] || continue
 		TARGET_KEYS+=("$k")
 		T_NAME["$k"]="$name"
@@ -114,7 +115,7 @@ import sys
 
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 for t in data["targets"]:
-    print("\t".join([
+    fields = [
         t["key"],
         t["name"],
         t.get("base", ""),
@@ -125,7 +126,9 @@ for t in data["targets"]:
         "true" if t.get("sysupgrade") else "false",
         t["initramfs_suffix"],
         "true" if t.get("fttr") else "false",
-    ]))
+    ]
+    assert all("|" not in str(f) for f in fields), t["key"]
+    print("|".join(str(f) for f in fields))
 PY
 )
 	[[ ${#TARGET_KEYS[@]} -gt 0 ]] || die "机型清单为空: $TARGETS_JSON"
