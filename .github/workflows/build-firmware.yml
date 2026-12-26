@@ -426,19 +426,27 @@ jobs:
             exit 0
           fi
           # 仅删除本次构建机型对应的旧固件镜像（.bin / .itb），其它附件与历史 Release 保持不变
-          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets | python3 -c '
-import json, os, re, sys
-models = [m for m in os.environ["MODELS"].split(",") if m]
-model_re = "|".join(re.escape(m) for m in models)
-for a in json.load(sys.stdin)["assets"]:
-    name = a["name"]
-    if model_re and re.search(r"\.(bin|itb)$", name) and re.search(model_re, name):
-        print(str(a["id"]) + "\t" + name)
-' | while IFS=$'\t' read -r aid aname; do
-              [ -n "$aid" ] || continue
-              echo "删除旧镜像包: $aname"
-              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/$aid" >/dev/null
-            done
+          tmp="$(mktemp -d)"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets > "$tmp/assets.json"
+          python3 - "$tmp/assets.json" <<'PY' > "$tmp/old-images.tsv"
+          import json
+          import os
+          import re
+          import sys
+
+          models = [m for m in os.environ["MODELS"].split(",") if m]
+          model_re = "|".join(re.escape(m) for m in models)
+          for a in json.load(open(sys.argv[1], encoding="utf-8"))["assets"]:
+              name = a["name"]
+              if model_re and re.search(r"\.(bin|itb)$", name) and re.search(model_re, name):
+                  print(str(a["id"]) + "\t" + name)
+          PY
+          while IFS=$'\t' read -r aid aname; do
+            [ -n "$aid" ] || continue
+            echo "删除旧镜像包: $aname"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/$aid" >/dev/null
+          done < "$tmp/old-images.tsv"
+          rm -rf "$tmp"
 
       - name: 发布 GitHub 版本
         uses: softprops/action-gh-release@v2
