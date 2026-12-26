@@ -4,7 +4,7 @@
 # 参考 .github/workflows/build-firmware.yml：
 #   - 每次运行都会拉取 fxfall/ZWRT next 最新提交并重置工作区
 #   - 编译 SK-D840N 与 AC2100 固件，复用 .ccache 与 dl 缓存
-#   - 生成产物与发布说明，并自动创建 / 更新 GitHub Releases（tag 为对应型号）
+#   - 生成产物与发布说明，并自动创建 / 更新 GitHub Release（tag 为日期 YYYY-MM-DD，当天所有机型合并到一个 Release；不删除历史 Release）
 #
 # 用法:
 #   ./build.sh [选项] [all|sk-d840n|ac2100...]     # 默认 all
@@ -28,6 +28,9 @@ UPSTREAM_REF="${UPSTREAM_REF:-next}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 1)}"
 DO_UPLOAD=1
 SKIP_DEPS=0
+ALL_RELEASE_FILES=()
+ALL_NOTES=()
+ALL_MODELS=()
 
 export CCACHE_COMPILERCHECK="${CCACHE_COMPILERCHECK:-content}"
 export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-file_macro,locale,time_macros}"
@@ -198,9 +201,6 @@ generate_release_notes() {
 	PKG_COUNT="$pkg_count" \
 	OUT_DIR="$out_dir" \
 	ZWRT_PATH="$ZWRT_DIR" \
-	REPO_SLUG="${GITHUB_REPO:-local/unknown}" \
-	CFG_SHA="$CFG_SHA" \
-	ZWRT_SHA="$ZWRT_SHA" \
 	python3 - <<'PY'
 import json
 import os
@@ -217,9 +217,6 @@ build_time = os.environ.get("BUILD_TIME", "")
 pkg_count = os.environ.get("PKG_COUNT", "0")
 out_dir = pathlib.Path(os.environ["OUT_DIR"])
 zwrt_dir = pathlib.Path(os.environ["ZWRT_PATH"])
-repo = os.environ.get("REPO_SLUG", "")
-cfg_sha = os.environ.get("CFG_SHA", "")
-zwrt_sha = os.environ.get("ZWRT_SHA", "")
 
 manifest_path = out_dir / f"packages-{model}.txt"
 manifest_lines = [line.strip() for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -262,32 +259,23 @@ sysup = f"{image_prefix}-{model}-squashfs-sysupgrade-{rev}.bin"
 initramfs = f"{image_prefix}-{model}-{initramfs_suffix}"
 
 lines = [
-    f"# ZWRT 固件 · {model}",
+    f"## {model}",
     "",
     "| 项目 | 值 |",
     "| --- | --- |",
-    f"| 机型 | `{model}` |",
-    "| 管理地址 | http://192.168.1.1:80/ |",
-    "| 登录用户 | `root` |",
-    "| 登录密码 | 空密码（首次登录时密码框留空即可，SSH 同样免密） |",
     f"| 固件版本 | `{version}` |",
     f"| 编译时间 | {build_time} |",
-    f"| 源码 | `fxfall/ZWRT@{zwrt_sha}`（ref `next`） |",
-    f"| 配置仓库 | `{repo}@{cfg_sha}` |",
-    "| 触发方式 | 本地编译 |",
     "",
-    "## 编入的插件",
+    "### 编入的插件",
     "",
     f"- **插件清单**：{fmt(plugins)}",
     f"- **LuCI 界面**：{fmt(luci_ui)}",
     f"- **完整包清单**：附件 `packages-{model}.txt`（{pkg_count} 项，含机型默认包）",
     "",
-    "## 产物说明",
+    "### 产物说明",
     "",
     f"- `{sysup}`：系统内升级用",
     f"- `{initramfs}`：initramfs 引导镜像（首次刷入 / 救援用）",
-    "",
-    "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。",
     "",
 ]
 
@@ -297,56 +285,45 @@ print(out.read_text(encoding="utf-8"))
 PY
 }
 
-cleanup_old_releases() {
-	local model="$1"
-	local api="https://api.github.com"
-	local auth=(
-		-H "Authorization: Bearer ${GITHUB_AUTH_TOKEN}"
-		-H "Accept: application/vnd.github+json"
-		-H "X-GitHub-Api-Version: 2022-11-28"
-		-H "User-Agent: local-build-script"
-	)
-	local tmp resp code
-	tmp="$(mktemp -d)"
-	resp="$tmp/releases.json"
-
-	log "清理同型号旧 Release 与标签: $model"
-	code="$(curl -sS -o "$resp" -w '%{http_code}' "${auth[@]}" \
-		"$api/repos/$GITHUB_REPO/releases?per_page=100" || true)"
-	if [[ "$code" != "200" ]]; then
-		warn "查询 Releases 失败（HTTP $code），跳过旧 Release 清理"
-		rm -rf "$tmp"
-		return 0
-	fi
-
-	local rid rtag rcode
-	while IFS=$'\t' read -r rid rtag; do
-		[[ -n "$rid" ]] || continue
-		log "删除旧 Release: $rtag"
-		rcode="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE "${auth[@]}" \
-			"$api/repos/$GITHUB_REPO/releases/$rid" || true)"
-		if [[ "$rcode" == "204" ]]; then
-			# 删除 Release 后同步清理对应标签（标签可能已不存在，忽略失败）
-			curl -sS -o /dev/null -X DELETE "${auth[@]}" \
-				"$api/repos/$GITHUB_REPO/git/refs/tags/$rtag" || true
-		else
-			warn "删除旧 Release $rtag 失败（HTTP $rcode）"
-		fi
-	done < <(python3 - "$resp" "$model" <<'PY'
-import json
-import re
+generate_combined_release_notes() {
+	local date="$1" out="$2"
+	shift 2
+	RELEASE_DATE="$date" \
+	REPO_SLUG="${GITHUB_REPO:-local/unknown}" \
+	CFG_SHA="$CFG_SHA" \
+	ZWRT_SHA="$ZWRT_SHA" \
+	python3 - "$out" "$@" <<'PY'
+import os
+import pathlib
 import sys
 
-releases = json.load(open(sys.argv[1], encoding="utf-8"))
-pat = re.compile(r"^%s(-[0-9]{6}-[0-9]{4})?$" % re.escape(sys.argv[2]))
-for rel in releases:
-    tag = rel.get("tag_name", "")
-    if pat.match(tag):
-        print(f"{rel['id']}\t{tag}")
-PY
-)
+date = os.environ["RELEASE_DATE"]
+repo = os.environ.get("REPO_SLUG", "")
+cfg_sha = os.environ.get("CFG_SHA", "")
+zwrt_sha = os.environ.get("ZWRT_SHA", "")
+out = pathlib.Path(sys.argv[1])
+note_files = sys.argv[2:]
+if not note_files:
+    raise SystemExit("未找到任何机型的发布说明")
 
-	rm -rf "$tmp"
+header = "\n".join([
+    f"# ZWRT 固件 · {date}",
+    "",
+    "| 项目 | 值 |",
+    "| --- | --- |",
+    "| 管理地址 | http://192.168.1.1:80/ |",
+    "| 登录用户 | `root` |",
+    "| 登录密码 | 空密码（首次登录时密码框留空即可，SSH 同样免密） |",
+    f"| 源码 | `fxfall/ZWRT@{zwrt_sha}`（ref `next`） |",
+    f"| 配置仓库 | `{repo}@{cfg_sha}` |",
+    "| 触发方式 | 本地编译 |",
+])
+parts = [header]
+parts.extend(pathlib.Path(p).read_text(encoding="utf-8").strip() for p in note_files)
+parts.append("刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。")
+out.write_text("\n\n---\n\n".join(parts) + "\n", encoding="utf-8")
+print(out.read_text(encoding="utf-8"))
+PY
 }
 
 upload_release() {
@@ -395,25 +372,35 @@ PY
 			die "更新 Release 失败（HTTP $code）"
 		fi
 
-		# 固定 tag 下只保留本次构建的附件，先删除旧附件
+		# 当天已有 Release：仅删除本次机型对应的旧镜像包与同名附件，保留其它 Release 和附件
 		local assets="$tmp/assets.json"
 		code="$(curl -sS -o "$assets" -w '%{http_code}' "${auth[@]}" \
 			"$api/repos/$GITHUB_REPO/releases/$release_id/assets?per_page=100" || true)"
 		if [[ "$code" == "200" ]]; then
 			while IFS=$'\t' read -r aid aname; do
 				[[ -n "$aid" ]] || continue
-				log "删除旧附件: $aname"
+				log "删除旧镜像包: $aname"
 				local dcode
 				dcode="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE "${auth[@]}" \
 					"$api/repos/$GITHUB_REPO/releases/assets/$aid" || true)"
 				[[ "$dcode" == "204" ]] || warn "删除附件 $aname 失败（HTTP $dcode）"
-			done < <(python3 - "$assets" <<'PY'
+			done < <(BUILD_MODELS="${ALL_MODELS[*]}" \
+				NEW_ASSET_NAMES="$(printf '%s\n' "${files[@]##*/}")" \
+				python3 - "$assets" <<'PY'
 import json
+import os
+import re
 import sys
 
 assets = json.load(open(sys.argv[1], encoding="utf-8"))
+models = [m for m in re.split(r"[,\s]+", os.environ.get("BUILD_MODELS", "").strip()) if m]
+model_re = "|".join(re.escape(m) for m in models)
+new_names = set(os.environ.get("NEW_ASSET_NAMES", "").splitlines())
 for a in assets:
-    print(f"{a['id']}\t{a['name']}")
+    name = a["name"]
+    is_old_image = bool(model_re) and bool(re.search(r"\.(bin|itb)$", name)) and bool(re.search(model_re, name))
+    if is_old_image or name in new_names:
+        print(f"{a['id']}\t{name}")
 PY
 )
 		fi
@@ -525,14 +512,9 @@ build_target() {
 	generate_release_notes "$out_dir" "$model" "$target_dir" "$image_prefix" \
 		"$initramfs_suffix" "$rev"
 
-	if [[ $DO_UPLOAD -eq 1 ]]; then
-		cleanup_old_releases "$model"
-		upload_release "$model" "固件 ${model} ${STAMP}" \
-			"$out_dir/release-notes.md" \
-			"$sysupgrade_out" "$initramfs_out" "$manifest_out"
-	else
-		log "已跳过 Release 上传（--no-upload）"
-	fi
+	ALL_RELEASE_FILES+=("$sysupgrade_out" "$initramfs_out" "$manifest_out")
+	ALL_NOTES+=("$out_dir/release-notes.md")
+	ALL_MODELS+=("$model")
 }
 
 # -------------------- 参数解析 --------------------
@@ -610,10 +592,20 @@ CFG_SHA="$(git -C "$SCRIPT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo unk
 ensure_deps
 fetch_upstream
 STAMP="$(TZ='Asia/Shanghai' date +'%y%m%d-%H%M')"
+RELEASE_DATE="$(TZ='Asia/Shanghai' date +'%Y-%m-%d')"
 prepare_overlay_and_feeds
 
 for target in "${TARGETS[@]}"; do
 	build_target "$target"
 done
+
+if [[ $DO_UPLOAD -eq 1 ]]; then
+	generate_combined_release_notes "$RELEASE_DATE" "$RELEASE_DIR/release-notes.md" \
+		"${ALL_NOTES[@]}"
+	upload_release "$RELEASE_DATE" "ZWRT 固件 $RELEASE_DATE" \
+		"$RELEASE_DIR/release-notes.md" "${ALL_RELEASE_FILES[@]}"
+else
+	log "已跳过 Release 上传（--no-upload）"
+fi
 
 log "全部完成（targets: ${TARGETS[*]}）"

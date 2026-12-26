@@ -24,8 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
+      date: ${{ steps.set.outputs.date }}
+      models: ${{ steps.set.outputs.models }}
     steps:
-      - name: 生成编译矩阵
+      - name: 生成编译矩阵与发布日期
         id: set
         env:
           TARGETS: ${{ inputs.targets || 'all' }}
@@ -63,7 +65,9 @@ jobs:
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write("matrix=" + json.dumps({"include": included}) + "\n")
+              f.write("models=" + ",".join(t["model"] for t in included) + "\n")
           PY
+          echo "date=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -232,15 +236,15 @@ jobs:
           echo "Firmware revision: ${REV}"
           ls -lh release/
 
-      - name: 生成发布说明
+      - name: 生成机型发布说明
         env:
+          TARGET_KEY: ${{ matrix.key }}
           TARGET_MODEL: ${{ matrix.model }}
           TARGET_DIR: ${{ matrix.target_dir }}
           IMAGE_PREFIX: ${{ matrix.image_prefix }}
           INITRAMFS_SUFFIX: ${{ matrix.initramfs_suffix }}
           ZWRT_SHA: ${{ steps.zwrt.outputs.sha }}
           STAMP: ${{ steps.zwrt.outputs.stamp }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           TARGET_PATH="zwrt/bin/targets/${TARGET_DIR}"
@@ -304,68 +308,143 @@ jobs:
           def fmt(items):
               return "、".join(items) if items else "无"
 
-          event = os.environ.get("EVENT_NAME", "")
-          trigger = ("定时自动编译" if event == "schedule" else "手动触发") + f" (run #{os.environ.get('GITHUB_RUN_NUMBER', '')})"
-          repo = os.environ.get("GITHUB_REPOSITORY", "")
-          cfg_sha = os.environ.get("GITHUB_SHA", "")[:7]
           zwrt_sha = os.environ.get("ZWRT_SHA", "")
           version = f"{version_number}-{stamp}"
           sysup = f"{image_prefix}-{model}-squashfs-sysupgrade-{rev}.bin"
           initramfs = f"{image_prefix}-{model}-{initramfs_suffix}"
 
           lines = [
-              f"# ZWRT 固件 · {model}",
+              f"## {model}",
               "",
               "| 项目 | 值 |",
               "| --- | --- |",
-              f"| 机型 | `{model}` |",
-              "| 管理地址 | http://192.168.1.1:80/ |",
-              "| 登录用户 | `root` |",
-              "| 登录密码 | 空密码（首次登录时密码框留空即可，SSH 同样免密） |",
               f"| 固件版本 | `{version}` |",
               f"| 编译时间 | {build_time} |",
-              f"| 源码 | `fxfall/ZWRT@{zwrt_sha}`（ref `next`） |",
-              f"| 配置仓库 | `{repo}@{cfg_sha}` |",
-              f"| 触发方式 | {trigger} |",
               "",
-              "## 编入的插件",
+              "### 编入的插件",
               "",
               f"- **插件清单**：{fmt(plugins)}",
               f"- **LuCI 界面**：{fmt(luci_ui)}",
               f"- **完整包清单**：附件 `packages-{model}.txt`（{pkg_count} 项，含机型默认包）",
               "",
-              "## 产物说明",
+              "### 产物说明",
               "",
               f"- `{sysup}`：系统内升级用",
               f"- `{initramfs}`：initramfs 引导镜像（首次刷入 / 救援用）",
               "",
-              "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。",
-              "",
           ]
 
-          out = pathlib.Path("release-notes.md")
+          key = os.environ["TARGET_KEY"]
+          out = pathlib.Path(f"release-notes-{key}.md")
           out.write_text("\n".join(lines), encoding="utf-8")
           print(out.read_text(encoding="utf-8"))
+          pathlib.Path(f"build-info-{key}.json").write_text(
+              json.dumps({"zwrt_sha": zwrt_sha, "stamp": stamp}, ensure_ascii=False),
+              encoding="utf-8",
+          )
           PY
 
-      - name: 删除旧 Release 与标签
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.key }}
+          path: |
+            release/*
+            release-notes-${{ matrix.key }}.md
+            build-info-${{ matrix.key }}.json
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_DATE: ${{ needs.prepare.outputs.date }}
+      MODELS: ${{ needs.prepare.outputs.models }}
+    steps:
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 汇总固件与发布说明
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          find artifacts -type f -path '*/release/*' -exec cp -v {} release/ \;
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          date = os.environ["RELEASE_DATE"]
+          root = pathlib.Path("artifacts")
+          info_files = sorted(root.glob("*/build-info-*.json"))
+          info = json.loads(info_files[0].read_text(encoding="utf-8")) if info_files else {}
+          sections = sorted(root.glob("*/release-notes-*.md"))
+          if not sections:
+              raise SystemExit("未找到任何机型的发布说明")
+
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          trigger = ("定时自动编译" if event == "schedule" else "手动触发") + \
+              f" (run #{os.environ.get('GITHUB_RUN_NUMBER', '')})"
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          cfg_sha = os.environ.get("GITHUB_SHA", "")[:7]
+          zwrt_sha = info.get("zwrt_sha", "")
+
+          header = "\n".join([
+              f"# ZWRT 固件 · {date}",
+              "",
+              "| 项目 | 值 |",
+              "| --- | --- |",
+              "| 管理地址 | http://192.168.1.1:80/ |",
+              "| 登录用户 | `root` |",
+              "| 登录密码 | 空密码（首次登录时密码框留空即可，SSH 同样免密） |",
+              f"| 源码 | `fxfall/ZWRT@{zwrt_sha}`（ref `next`） |",
+              f"| 配置仓库 | `{repo}@{cfg_sha}` |",
+              f"| 触发方式 | {trigger} |",
+          ])
+          parts = [header]
+          parts.extend(p.read_text(encoding="utf-8").strip() for p in sections)
+          parts.append("刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。")
+          out = pathlib.Path("release-notes.md")
+          out.write_text("\n\n---\n\n".join(parts) + "\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8"))
+          PY
+          ls -lh release/
+
+      - name: 清理当天 Release 中的旧镜像包
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MODEL: ${{ matrix.model }}
         run: |
-          # 删除同型号的旧 Release 及标签（同时兼容旧版 型号-时间戳 标签）
-          old_tags=$(gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
-            | grep -E "^${MODEL}(-[0-9]{6}-[0-9]{4})?$" || true)
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            echo "删除旧 Release: $tag"
-            gh release delete "$tag" --yes --cleanup-tag || true
-          done <<< "$old_tags"
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.date }}"
+          # 保留所有历史 Release；当天尚无 Release 时由发布步骤直接创建
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "当天尚无 Release: $TAG"
+            exit 0
+          fi
+          # 仅删除本次构建机型对应的旧固件镜像（.bin / .itb），其它附件与历史 Release 保持不变
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets | python3 -c '
+import json, os, re, sys
+models = [m for m in os.environ["MODELS"].split(",") if m]
+model_re = "|".join(re.escape(m) for m in models)
+for a in json.load(sys.stdin)["assets"]:
+    name = a["name"]
+    if model_re and re.search(r"\.(bin|itb)$", name) and re.search(model_re, name):
+        print(str(a["id"]) + "\t" + name)
+' | while IFS=$'\t' read -r aid aname; do
+              [ -n "$aid" ] || continue
+              echo "删除旧镜像包: $aname"
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/$aid" >/dev/null
+            done
 
       - name: 发布 GitHub 版本
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ matrix.model }}
-          name: "固件 ${{ steps.zwrt.outputs.model }} ${{ steps.zwrt.outputs.stamp }}"
+          tag_name: ${{ needs.prepare.outputs.date }}
+          name: "ZWRT 固件 ${{ needs.prepare.outputs.date }}"
           body_path: release-notes.md
           files: release/*
+          overwrite_files: true

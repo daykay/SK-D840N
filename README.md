@@ -4,7 +4,7 @@
 
 ## 支持机型
 
-| 目标 key | 机型 | 平台 | 配置文件 | 固件 tag / model |
+| 目标 key | 机型 | 平台 | 配置文件 | 固件 model |
 | --- | --- | --- | --- | --- |
 | `sk-d840n` | Skyworth SK-D840N | `zte/zx279133` | `configs/sk-d840n.config` | `skyworth_sk-d840n` |
 | `ac2100` | Xiaomi Mi Router AC2100 | `ramips/mt7621` | `configs/ac2100.config` | `xiaomi_mi-router-ac2100` |
@@ -44,10 +44,10 @@
 4. 添加 Vantage feed、自定义 rootfs 文件、Vantage 官方签名公钥以及 `fwupdate` 配置。
 5. 更新并安装 feeds，应用对应 `.config`（自动确保 `CONFIG_DEVEL=y` 与 `CONFIG_CCACHE=y`）。
 6. 下载源码并编译固件。
-7. 收集产物并生成发布说明，发布到 GitHub Releases：
-   - `tag_name` 为对应机型 model；
-   - 发布前删除同型号旧的 Release 与标签（兼容旧版 `model-时间戳` 标签）；
-   - 上传 sysupgrade、initramfs 与软件包清单。
+7. 汇总所有机型的产物并生成发布说明，合并发布到同一个 GitHub Release：
+   - `tag_name` 与 `name` 均为北京时间日期（`YYYY-MM-DD`，如 `2026-12-26`）；
+   - 保留所有历史 Release；当天已有 Release 时，仅删除其中本次机型对应的旧固件镜像（`.bin` / `.itb`）并上传新镜像；
+   - 上传当天所有机型的 sysupgrade、initramfs 与软件包清单。
 
 ### 产物命名
 
@@ -121,7 +121,7 @@ release/
 └── xiaomi_mi-router-ac2100/    # AC2100 的 sysupgrade / initramfs / manifest / release-notes.md
 ```
 
-使用默认参数（未加 `--no-upload`）时，脚本会先删除同型号旧 Release 与标签，再创建新 Release 并上传本次产物。
+使用默认参数（未加 `--no-upload`）时，脚本会按北京时间日期（`YYYY-MM-DD`）创建或更新 Release，保留所有历史 Release；当天已有 Release 时仅替换本次机型的旧镜像包并上传新产物；合并后的发布说明位于 `release/release-notes.md`。
 
 ## 配置维护说明
 
